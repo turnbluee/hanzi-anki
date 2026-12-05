@@ -238,6 +238,28 @@
     </form>
   </dialog>
 
+  <!-- Модальное окно загрузки MP3 по прямой ссылке -->
+  <dialog id="audio-url-dialog" class="modal modal-sm">
+    <form method="dialog" class="modal-body">
+      <div class="modal-header">
+        <h3>Загрузить MP3 по ссылке</h3>
+        <button class="btn btn-icon" value="cancel" type="submit" aria-label="Закрыть">✕</button>
+      </div>
+      <p class="panel-note">
+        Вставьте прямую ссылку на <code>.mp3</code>. Файл скачается и вошьётся внутрь колоды — в Anki звук будет работать полностью офлайн.
+      </p>
+      <label class="field">
+        <span>Прямая ссылка (URL)</span>
+        <input id="audio-url-input" type="url" placeholder="https://.../nihao.mp3" autocomplete="off" />
+      </label>
+      <div id="audio-url-error" class="inline-error" hidden></div>
+      <div class="modal-actions">
+        <button class="btn btn-secondary" value="cancel" type="submit">Отмена</button>
+        <button id="btn-audio-url-fetch" class="btn btn-primary" type="button">Загрузить MP3</button>
+      </div>
+    </form>
+  </dialog>
+
   <div id="floating-tooltip" class="floating-tooltip" role="tooltip" hidden></div>
   <input id="row-audio-picker" type="file" accept=".mp3,audio/mpeg" hidden />
   <audio id="audio-preview" hidden></audio>

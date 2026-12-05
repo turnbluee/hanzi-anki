@@ -229,6 +229,7 @@ code {
 }
 
 input[type="text"],
+input[type="url"],
 select,
 textarea {
   width: 100%;
@@ -242,6 +243,7 @@ textarea {
 }
 
 input[type="text"]:focus,
+input[type="url"]:focus,
 select:focus,
 textarea:focus {
   outline: 2px solid var(--accent-soft);
@@ -762,6 +764,25 @@ html[data-theme="dark"] .btn-primary {
   background: var(--surface);
   color: var(--text);
   box-shadow: 0 18px 40px rgba(0, 0, 0, 0.25);
+}
+
+.modal.modal-sm {
+  width: min(500px, calc(100vw - 24px));
+}
+
+.inline-error {
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--bad);
+  background: var(--bad-bg);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.inline-error a {
+  color: var(--accent);
+  font-weight: 500;
 }
 
 .modal::backdrop {

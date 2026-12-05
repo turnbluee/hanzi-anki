@@ -106,6 +106,10 @@ const el = {
   pasteTextarea: document.getElementById("paste-textarea"),
   pasteReplace: document.getElementById("paste-replace"),
   btnPasteApply: document.getElementById("btn-paste-apply"),
+  audioUrlDialog: document.getElementById("audio-url-dialog"),
+  audioUrlInput: document.getElementById("audio-url-input"),
+  audioUrlError: document.getElementById("audio-url-error"),
+  btnAudioUrlFetch: document.getElementById("btn-audio-url-fetch"),
   rowAudioPicker: document.getElementById("row-audio-picker"),
   audioPreview: document.getElementById("audio-preview"),
   floatingTooltip: document.getElementById("floating-tooltip"),
@@ -342,7 +346,24 @@ function renderTable() {
         el.rowAudioPicker.value = "";
         el.rowAudioPicker.click();
       });
-      audioWrap.appendChild(pickBtn);
+
+      const urlBtn = document.createElement("button");
+      urlBtn.type = "button";
+      urlBtn.className = "btn btn-secondary btn-sm";
+      urlBtn.textContent = "URL";
+      urlBtn.title = "Загрузить MP3 по прямой ссылке";
+      urlBtn.addEventListener("click", () => {
+        activeAudioRowIdx = index;
+        el.audioUrlInput.value = "";
+        el.audioUrlError.hidden = true;
+        el.audioUrlError.textContent = "";
+        el.btnAudioUrlFetch.disabled = false;
+        el.btnAudioUrlFetch.textContent = "Загрузить MP3";
+        el.audioUrlDialog.showModal();
+        el.audioUrlInput.focus();
+      });
+
+      audioWrap.append(pickBtn, urlBtn);
     }
     tdAudio.appendChild(audioWrap);
     tr.appendChild(tdAudio);
@@ -681,20 +702,117 @@ function addEmptyRow() {
 el.btnAddRow.addEventListener("click", addEmptyRow);
 el.btnAddRowBottom.addEventListener("click", addEmptyRow);
 
-el.rowAudioPicker.addEventListener("change", async () => {
-  const file = el.rowAudioPicker.files && el.rowAudioPicker.files[0];
-  if (!file || activeAudioRowIdx < 0 || !state.rows[activeAudioRowIdx]) return;
-  const buf = await file.arrayBuffer();
-  const safeName = file.name.replace(/[^A-Za-z0-9._-]+/g, "_");
-  const key = `audio/${safeName.toLowerCase().endsWith(".mp3") ? safeName : `${safeName}.mp3`}`;
-  audioStore.set(key, new Uint8Array(buf));
+function attachAudioBytes(rowIndex, rawName, bytes) {
+  const row = state.rows[rowIndex];
+  if (!row) return;
+  const safeName = rawName.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._]+/, "") || "clip.mp3";
+  const filename = safeName.toLowerCase().endsWith(".mp3") ? safeName : `${safeName}.mp3`;
+  const key = `audio/${filename}`;
+  audioStore.set(key, bytes);
   if (audioObjectUrls.has(key)) {
     URL.revokeObjectURL(audioObjectUrls.get(key));
     audioObjectUrls.delete(key);
   }
-  state.rows[activeAudioRowIdx].audio = key;
+  row.audio = key;
   saveDraft();
   renderTable();
+}
+
+el.rowAudioPicker.addEventListener("change", async () => {
+  const file = el.rowAudioPicker.files && el.rowAudioPicker.files[0];
+  if (!file || activeAudioRowIdx < 0 || !state.rows[activeAudioRowIdx]) return;
+  const buf = await file.arrayBuffer();
+  attachAudioBytes(activeAudioRowIdx, file.name, new Uint8Array(buf));
+});
+
+function showAudioUrlError(message, fallbackUrl = "") {
+  el.audioUrlError.hidden = false;
+  el.audioUrlError.textContent = message;
+  if (fallbackUrl) {
+    el.audioUrlError.appendChild(document.createTextNode(" "));
+    const link = document.createElement("a");
+    link.href = fallbackUrl;
+    link.target = "_blank";
+    link.rel = "noopener";
+    link.textContent = "Открыть ссылку в новой вкладке";
+    el.audioUrlError.appendChild(link);
+  }
+}
+
+async function fetchAudioFromUrl() {
+  const rawUrl = el.audioUrlInput.value.trim();
+  el.audioUrlError.hidden = true;
+  if (!rawUrl) {
+    showAudioUrlError("Вставьте ссылку на MP3-файл.");
+    return;
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    showAudioUrlError("Некорректный формат ссылки. Ожидается полный адрес вида https://...");
+    return;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    showAudioUrlError("Поддерживаются только ссылки http:// и https://.");
+    return;
+  }
+
+  el.btnAudioUrlFetch.disabled = true;
+  el.btnAudioUrlFetch.textContent = "Загружаю...";
+  try {
+    const res = await fetch(parsed.href, { mode: "cors" });
+    if (!res.ok) {
+      showAudioUrlError(
+        `Сервер вернул ошибку ${res.status}. Попробуйте скачать файл вручную и прикрепить кнопкой «+ MP3».`,
+        parsed.href
+      );
+      return;
+    }
+    const contentType = (res.headers.get("content-type") || "").toLowerCase();
+    if (contentType.includes("text/html")) {
+      showAudioUrlError(
+        "По этой ссылке открывается HTML-страница, а не прямой MP3-файл.",
+        parsed.href
+      );
+      return;
+    }
+    const buf = await res.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    if (bytes.byteLength < 128) {
+      showAudioUrlError("Файл слишком маленький и не похож на MP3.");
+      return;
+    }
+    if (bytes.byteLength > 10 * 1024 * 1024) {
+      showAudioUrlError("Файл больше 10 МБ — для карточки Anki используйте более короткий MP3.");
+      return;
+    }
+    const head = new TextDecoder("ascii", { fatal: false }).decode(bytes.slice(0, 32)).trimStart().toLowerCase();
+    if (head.startsWith("<!doctype") || head.startsWith("<html")) {
+      showAudioUrlError("По ссылке вернулась HTML-страница вместо MP3-файла.", parsed.href);
+      return;
+    }
+    const urlBasename = decodeURIComponent(parsed.pathname.split("/").pop() || "").trim();
+    const fallbackStem = (state.rows[activeAudioRowIdx] && state.rows[activeAudioRowIdx].uid) || "clip";
+    attachAudioBytes(activeAudioRowIdx, urlBasename || `${fallbackStem}.mp3`, bytes);
+    el.audioUrlDialog.close();
+  } catch {
+    showAudioUrlError(
+      "Браузер не смог скачать файл напрямую: сайт не разрешает загрузку со сторонних страниц (ограничение CORS — так часто бывает на Forvo). Сохраните MP3 вручную и прикрепите кнопкой «+ MP3».",
+      parsed.href
+    );
+  } finally {
+    el.btnAudioUrlFetch.disabled = false;
+    el.btnAudioUrlFetch.textContent = "Загрузить MP3";
+  }
+}
+
+el.btnAudioUrlFetch.addEventListener("click", fetchAudioFromUrl);
+el.audioUrlInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    fetchAudioFromUrl();
+  }
 });
 
 el.btnPasteModal.addEventListener("click", () => {
