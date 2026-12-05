@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>hanzi-anki Studio — конструктор офлайн-колод Anki для китайского</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">汉</span>
+        <div>
+          <h1>hanzi-anki Studio</h1>
+          <p class="subtitle">Конструктор офлайн-колод Anki с прописями и проверкой пиньиня</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="engine-badge" class="badge badge-loading" title="Python-движок загружается в браузер локально">
+          <span class="dot"></span>
+          <span id="engine-status-text">Загрузка движка...</span>
+        </span>
+        <button id="btn-open-zip" class="btn btn-secondary" type="button" title="Открыть ранее сохранённый проект .zip">
+          Открыть .zip
+        </button>
+        <input id="input-open-zip" type="file" accept=".zip" hidden />
+        <button id="btn-save-zip" class="btn btn-secondary" type="button" title="Сохранить проект (course.toml, cards.tsv и аудио) в .zip">
+          Сохранить .zip
+        </button>
+        <button id="btn-theme" class="btn btn-icon" type="button" title="Переключить тему" aria-label="Переключить тему">
+          ☾
+        </button>
+        <a class="btn btn-ghost" href="https://github.com/turnbluee/hanzi-anki" target="_blank" rel="noopener">
+          GitHub
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="card panel" aria-labelledby="settings-heading">
+      <div class="panel-header">
+        <h2 id="settings-heading">1. Настройки курса</h2>
+        <span class="hint-inline">Всё собирается локально в вашем браузере — данные никуда не отправляются</span>
+      </div>
+
+      <div class="settings-grid">
+        <label class="field">
+          <span>Название курса</span>
+          <input id="course-name" type="text" placeholder="Мой китайский A1" />
+        </label>
+
+        <label class="field">
+          <span>Версия колоды</span>
+          <input id="course-version" type="text" placeholder="1.0.0" />
+        </label>
+
+        <label class="field field-wide">
+          <span>Корневая колода в Anki <small>(не меняйте после публикации, чтобы сохранялся прогресс)</small></span>
+          <input id="course-deck-root" type="text" placeholder="Мой китайский [38a0a13c]" />
+        </label>
+      </div>
+
+      <div class="toggles-row">
+        <label class="checkbox">
+          <input id="dir-writing" type="checkbox" checked />
+          <span>Письмо (русский → пропись + pinyin)</span>
+        </label>
+        <label class="checkbox">
+          <input id="dir-translation" type="checkbox" checked />
+          <span>Перевод (иероглиф → перевод + pinyin)</span>
+        </label>
+        <label class="checkbox">
+          <input id="opt-group-subdecks" type="checkbox" checked />
+          <span>Подколоды по урокам / группам</span>
+        </label>
+        <label class="checkbox">
+          <input id="opt-group-packages" type="checkbox" />
+          <span>Отдельный .apkg на каждую группу</span>
+        </label>
+        <label class="checkbox">
+          <input id="opt-strict" type="checkbox" />
+          <span>Строгая проверка (замечания как ошибки)</span>
+        </label>
+      </div>
+
+      <details class="extra-settings">
+        <summary>Дополнительно: ID курса и учебный рукописный шрифт</summary>
+        <div class="extra-settings-body">
+          <label class="field">
+            <span>Постоянный UUID курса (<code>course_id</code>)</span>
+            <div class="inline-control">
+              <input id="course-id" type="text" readonly />
+              <button id="btn-new-uuid" class="btn btn-secondary btn-sm" type="button" title="Сгенерировать новый UUID для нового отдельного курса">
+                Новый ID
+              </button>
+            </div>
+          </label>
+
+          <div class="field">
+            <span>Рукописный шрифт (<code>.woff2</code> / <code>.ttf</code>, необязательно)</span>
+            <div class="inline-control">
+              <button id="btn-pick-font" class="btn btn-secondary btn-sm" type="button">Выбрать шрифт</button>
+              <input id="input-font" type="file" accept=".woff2,.woff,.ttf,.otf" hidden />
+              <span id="font-label" class="muted">Не выбран (чистая печатная форма + пропись)</span>
+              <button id="btn-clear-font" class="btn btn-ghost btn-sm" type="button" hidden>Убрать</button>
+            </div>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <section class="card panel" aria-labelledby="cards-heading">
+      <div class="panel-header">
+        <div>
+          <h2 id="cards-heading">2. Словарь карточек <span id="cards-count" class="count-pill">0</span></h2>
+          <p class="panel-note">
+            Pinyin — цифрами тонов без пробелов: <code>ni3hao3</code>, нейтральный тон — <code>0</code> (<code>xie4xie0</code>), <code>ü</code> — как <code>v</code> (<code>lv3</code>), эрхуа — <code>zhe4r</code>.
+          </p>
+        </div>
+
+        <div class="toolbar">
+          <button id="btn-add-row" class="btn btn-primary" type="button">+ Добавить карточку</button>
+          <button id="btn-paste-modal" class="btn btn-secondary" type="button">Вставить из Excel / TSV</button>
+          <button id="btn-upload-tsv" class="btn btn-secondary" type="button">Загрузить TSV/CSV</button>
+          <input id="input-upload-tsv" type="file" accept=".tsv,.csv,.txt" hidden />
+          <button id="btn-download-tsv" class="btn btn-ghost" type="button">Скачать TSV</button>
+          <label class="checkbox compact-toggle">
+            <input id="toggle-advanced" type="checkbox" />
+            <span>Расширенные колонки</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table id="cards-table" class="cards-table">
+          <thead>
+            <tr>
+              <th class="col-num">#</th>
+              <th class="col-uid">UID</th>
+              <th class="col-hanzi">Иероглиф *</th>
+              <th class="col-pinyin">Pinyin *</th>
+              <th class="col-russian">Перевод *</th>
+              <th class="col-group">Урок / группа</th>
+              <th class="col-audio">Озвучка MP3</th>
+              <th class="col-adv">Тип</th>
+              <th class="col-adv">Цель письма</th>
+              <th class="col-adv">Доп. pinyin</th>
+              <th class="col-adv">Синонимы (через |)</th>
+              <th class="col-adv">Контекст</th>
+              <th class="col-adv">Заметки</th>
+              <th class="col-actions" aria-label="Действия"></th>
+            </tr>
+          </thead>
+          <tbody id="cards-tbody"></tbody>
+        </table>
+      </div>
+
+      <div class="table-footer">
+        <button id="btn-add-row-bottom" class="btn btn-secondary btn-sm" type="button">+ Добавить строку</button>
+        <div class="table-footer-right">
+          <button id="btn-load-starter" class="btn btn-ghost btn-sm" type="button">Загрузить пример</button>
+          <button id="btn-clear-rows" class="btn btn-ghost btn-sm danger-text" type="button">Очистить таблицу</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card panel build-panel" aria-labelledby="build-heading">
+      <div class="build-bar">
+        <div>
+          <h2 id="build-heading">3. Проверка и сборка колоды</h2>
+          <p id="build-hint" class="panel-note">
+            Проверит pinyin, дубли, омонимы и наличие порядка черт, затем соберёт готовый офлайн-файл для Anki.
+          </p>
+        </div>
+        <div class="build-actions">
+          <button id="btn-check" class="btn btn-secondary btn-lg" type="button" disabled>
+            Проверить курс
+          </button>
+          <button id="btn-build" class="btn btn-primary btn-lg" type="button" disabled>
+            Собрать и скачать .apkg
+          </button>
+        </div>
+      </div>
+
+      <div id="report-box" class="report-box" hidden></div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <p>
+      <strong>hanzi-anki Studio</strong> — работает на том же Python-ядре, что и CLI <code>hanzi-anki</code>.
+      Чтобы обновить колоду позже без потери прогресса у студентов, сохраните проект кнопкой «Сохранить .zip».
+    </p>
+  </footer>
+
+  <!-- Модальное окно вставки таблицы из Excel / Google Sheets -->
+  <dialog id="paste-dialog" class="modal">
+    <form method="dialog" class="modal-body">
+      <div class="modal-header">
+        <h3>Вставить таблицу из Excel / Google Sheets</h3>
+        <button class="btn btn-icon" value="cancel" type="submit" aria-label="Закрыть">✕</button>
+      </div>
+      <p class="panel-note">
+        Скопируйте строки из Excel, Google Таблиц или TSV-файла и вставьте ниже.
+        Понимаются заголовки на русском и английском (<code>Иероглиф</code>, <code>Pinyin</code>, <code>Перевод</code>, <code>Урок</code>, <code>Заметки</code>) или просто 3 колонки без заголовка (<code>иероглиф, pinyin, перевод</code>).
+      </p>
+      <textarea id="paste-textarea" rows="10" placeholder="Иероглиф	Pinyin	Перевод	Урок&#10;茶	cha2	чай	Урок 1&#10;你好	ni3hao3	привет	Урок 1"></textarea>
+      <div class="modal-options">
+        <label class="checkbox">
+          <input id="paste-replace" type="checkbox" />
+          <span>Заменить текущую таблицу (иначе строки добавятся в конец)</span>
+        </label>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-secondary" value="cancel" type="submit">Отмена</button>
+        <button id="btn-paste-apply" class="btn btn-primary" value="apply" type="button">Импортировать строки</button>
+      </div>
+    </form>
+  </dialog>
+
+  <input id="row-audio-picker" type="file" accept=".mp3,audio/mpeg" hidden />
+  <audio id="audio-preview" hidden></audio>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

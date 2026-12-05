@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import genanki
-from fontTools.ttLib import TTFont
 
 from audio import load_audio_files, validate_audio_coverage
 from build_assets import (
@@ -645,6 +644,8 @@ def check_course(
             )
         else:
             try:
+                from fontTools.ttLib import TTFont
+
                 with TTFont(config.font_path) as font:
                     supported = font.getBestCmap()
                     chars_to_check = set()
@@ -665,7 +666,7 @@ def check_course(
                             source=config.font_path,
                         )
                     )
-            except OSError as exc:
+            except (ImportError, OSError) as exc:
                 errors.append(
                     Diagnostic(
                         code="invalid-font",

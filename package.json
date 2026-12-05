@@ -1,10 +1,10 @@
 {
   "name": "hanzi-anki",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "private": true,
   "description": "Offline Chinese Anki deck generator (JS tests and Hanzi Writer vendor assets)",
   "scripts": {
-    "test": "node --check web/card.js && node tests/test_card.js && node tests/test_card_flow.js && node tests/test_ru_to_zh_and_back.js"
+    "test": "node --check web/card.js && node --check studio/worker.js && node tests/test_card.js && node tests/test_card_flow.js && node tests/test_ru_to_zh_and_back.js && node tests/test_studio_tsv.mjs"
   },
   "dependencies": {
     "hanzi-writer": "3.7.3",

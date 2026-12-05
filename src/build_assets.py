@@ -10,8 +10,6 @@ import zipfile
 from pathlib import Path
 from typing import Self
 
-from fontTools.ttLib import TTFont
-
 from validators import CardRecord, ValidationError, is_cjk
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -161,6 +159,8 @@ def build_font_asset(
     """Проверить покрытие всех слов и ключей, включить шрифт в Anki media."""
     if not font_path.is_file():
         raise ValidationError(f"Не найден файл шрифта: {font_path}")
+    from fontTools.ttLib import TTFont
+
     with TTFont(font_path) as font:
         supported = font.getBestCmap()
         chars_to_check = set()

@@ -31,7 +31,7 @@ jobs:
         run: npm ci
 
       - name: Lint with ruff
-        run: python -m ruff check src tests
+        run: python -m ruff check src scripts tests
 
       - name: Validate starter course
         run: |
@@ -43,6 +43,15 @@ jobs:
 
       - name: Run JavaScript tests
         run: npm test
+
+      - name: Verify Studio static build
+        run: |
+          python -m pip install hatchling
+          python scripts/build_studio.py --output-dir /tmp/hanzi-studio-test
+          test -s /tmp/hanzi-studio-test/index.html
+          test -s /tmp/hanzi-studio-test/app-config.json
+          test -s /tmp/hanzi-studio-test/wheels/hanzi_anki-*.whl
+          rm -rf /tmp/hanzi-studio-test
 
       - name: Verify standalone wheel install and hanzi-anki CLI
         run: |
