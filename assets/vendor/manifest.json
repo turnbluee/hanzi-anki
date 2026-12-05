@@ -1,0 +1,19 @@
+{
+  "hanzi_writer": {
+    "name": "hanzi-writer",
+    "version": "3.7.3",
+    "license": "MIT",
+    "file": "hanzi-writer.min.js",
+    "sha256": "17b11a1e025b780cb518d49b30faacc770dfa7fbc387aa3876e3e5c1bd31e642",
+    "license_file": "LICENSE-hanzi-writer.txt"
+  },
+  "hanzi_writer_data": {
+    "name": "hanzi-writer-data",
+    "version": "2.0.1",
+    "license": "Arphic Public License (ARPHICPL.TXT)",
+    "file": "hanzi-writer-data.zip",
+    "character_count": 9574,
+    "sha256": "93c895c204b8f83f12a3051ee9a478857bb3ce3ea8511fdf387c47e1561254bc",
+    "license_file": "LICENSE-hanzi-writer-data.txt"
+  }
+}

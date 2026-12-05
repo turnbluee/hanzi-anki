@@ -1,0 +1,21 @@
+<main class="card-shell answer-side">
+  __HANZI_DISPLAY_ANSWER__
+  <div class="answer-pinyin">{{Pinyin}}</div>
+  <div class="answer-russian">{{Russian}}</div>
+  {{#Context}}<div class="answer-context">{{Context}}</div>{{/Context}}
+  <div class="actions back-stroke-actions">
+    <button id="replay-strokes" class="secondary tappable" type="button">Порядок черт</button>
+  </div>
+  <div id="back-writers" class="writers" hidden></div>
+  {{#Audio}}<div class="answer-audio">{{Audio}}</div>{{/Audio}}
+  {{#Notes}}<div class="notes">{{Notes}}</div>{{/Notes}}
+  <hr>
+  <h2>Ваша проверка</h2>
+  <div id="answer-results"></div>
+  <div class="deck-version">колода v__DECK_VERSION__</div>
+</main>
+<div class="secret-fields" aria-hidden="true">
+  <span id="field-course-id">__COURSE_ID__</span><span id="field-uid">{{UID}}</span><span id="field-pinyin">{{Pinyin}}</span><span id="field-pinyin-accepted">{{PinyinAccepted}}</span><span id="field-hanzi-data" data-src="_hanzi-data.js"></span><span id="field-hanzi-writer" data-src="_hanzi-writer.min.js"></span>
+</div>
+<script src="_card.js"></script>
+<script>ChineseCards.initBack("ru-to-zh");</script>

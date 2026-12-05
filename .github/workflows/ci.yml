@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -r requirements-anki-test.txt
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Lint with ruff
+        run: python -m ruff check src tests
+
+      - name: Validate starter course
+        run: |
+          python src/validators.py examples/starter/cards.tsv
+          python src/build_course.py check examples/starter --strict
+
+      - name: Run Python tests (including Anki importer tests)
+        run: python -m pytest -v
+
+      - name: Run JavaScript tests
+        run: npm test
+
+      - name: Verify standalone wheel install and hanzi-anki CLI
+        run: |
+          python -m pip install .
+          tmpdir="$(mktemp -d)"
+          (
+            cd "$tmpdir"
+            hanzi-anki --version
+            hanzi-anki init "Мой курс" --name "Мой китайский"
+            hanzi-anki check "Мой курс" --strict
+            hanzi-anki build "Мой курс"
+            test -s "Мой курс/dist/"*.apkg
+          )
+          rm -rf "$tmpdir"
+
+  wheel-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: macos-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.13"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install wheel and run offline CLI smoke test
+        shell: python
+        run: |
+          import subprocess, sys, tempfile
+          from pathlib import Path
+          subprocess.run([sys.executable, "-m", "pip", "install", "."], check=True)
+          with tempfile.TemporaryDirectory() as d:
+              course_dir = Path(d) / "Мой курс"
+              subprocess.run(["hanzi-anki", "--version"], cwd=d, check=True)
+              subprocess.run(["hanzi-anki", "init", str(course_dir), "--name", "Мой китайский"], cwd=d, check=True)
+              subprocess.run(["hanzi-anki", "check", str(course_dir), "--strict"], cwd=d, check=True)
+              subprocess.run(["hanzi-anki", "build", str(course_dir)], cwd=d, check=True)
+              apkgs = list((course_dir / "dist").glob("*.apkg"))
+              assert len(apkgs) == 1 and apkgs[0].stat().st_size > 50_000, apkgs

@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hanzi-anki"
+version = "0.3.0"
+description = "Офлайн-генератор карточек Anki для изучения китайского языка с рукописной прописью и проверкой ответов"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "genanki==0.13.1",
+    "fonttools[woff]>=4.50,<5",
+]
+
+[project.scripts]
+hanzi-anki = "hanzi_anki.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hanzi_anki"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/audio.py" = "hanzi_anki/_core/audio.py"
+"src/azure_speech.py" = "hanzi_anki/_core/azure_speech.py"
+"src/bootstrap_audio.py" = "hanzi_anki/_core/bootstrap_audio.py"
+"src/build_assets.py" = "hanzi_anki/_core/build_assets.py"
+"src/build_course.py" = "hanzi_anki/_core/build_course.py"
+"src/build_deck.py" = "hanzi_anki/_core/build_deck.py"
+"src/course.py" = "hanzi_anki/_core/course.py"
+"src/download_audio.py" = "hanzi_anki/_core/download_audio.py"
+"src/pinyin.py" = "hanzi_anki/_core/pinyin.py"
+"src/validators.py" = "hanzi_anki/_core/validators.py"
+"templates" = "hanzi_anki/bundled/templates"
+"web/card.js" = "hanzi_anki/bundled/web/card.js"
+"assets/vendor" = "hanzi_anki/bundled/vendor"
+
+[tool.ruff]
+target-version = "py311"

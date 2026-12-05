@@ -1,0 +1,335 @@
+"""Сборка офлайн-пакетов Anki для курсов hanzi-anki."""
+
+from __future__ import annotations
+
+import html
+import re
+from pathlib import Path
+
+import genanki
+
+from audio import AudioFile
+from build_assets import (
+    DATA_PACKAGE,
+    DEFAULT_OUTPUT,
+    build_assets,
+    build_font_asset,
+    resolve_card_script,
+    resolve_templates_dir,
+)
+from course import (
+    CourseConfig,
+    course_guid,
+    course_model_id,
+    course_model_name,
+    effective_pinyin_accepted,
+    effective_russian_accepted,
+    effective_writing_target,
+)
+from validators import CardRecord, ValidationError
+
+ROOT = Path(__file__).resolve().parents[1]
+
+UNIVERSAL_FIELDS = (
+    "UID",
+    "Hanzi",
+    "WritingTarget",
+    "Pinyin",
+    "PinyinAccepted",
+    "Russian",
+    "RussianAccepted",
+    "Context",
+    "Notes",
+    "Audio",
+    "TranslateEnabled",
+)
+
+FONT_FORMAT_BY_SUFFIX = {
+    ".woff2": "woff2",
+    ".woff": "woff",
+    ".ttf": "truetype",
+    ".otf": "opentype",
+}
+
+TEMPLATE_MEDIA_NAMES = frozenset({
+    "_card.js",
+    "_hanzi-data.js",
+    "_hanzi-writer.min.js",
+    "_handwriting.woff2",
+})
+
+
+class RoutedCard(genanki.Card):
+    """Сохраняет номер шаблона, размещая карточку в нужной колоде и порядке."""
+
+    def __init__(self, card: genanki.Card, target_deck_id: int, due: int = 0):
+        super().__init__(card.ord, card.suspend)
+        self.target_deck_id = target_deck_id
+        self.card_due = due
+
+    def write_to_db(self, cursor, timestamp, deck_id, note_id, id_gen, due=0):
+        super().write_to_db(cursor, timestamp, self.target_deck_id, note_id, id_gen, self.card_due or due)
+
+
+def read_template(name: str) -> str:
+    return (resolve_templates_dir() / name).read_text(encoding="utf-8")
+
+
+def media_names(media: list[Path]) -> dict[str, str]:
+    """Map template media names like _card.js to their hashed build names."""
+    mapping: dict[str, str] = {}
+    for path in media:
+        plain = re.sub(r"-[0-9a-f]{10}(?=\.)", "", path.name, count=1)
+        if plain in TEMPLATE_MEDIA_NAMES:
+            mapping[plain] = path.name
+        elif re.fullmatch(r"_handwriting-[0-9a-f]{10}\.(?:woff2|woff|ttf|otf)", path.name):
+            mapping["_handwriting.woff2"] = path.name
+    return mapping
+
+
+def _hanzi_display_html(kind: str, *, with_font: bool) -> str:
+    base_class = "prompt hanzi-prompt" if kind == "prompt" else "answer-hanzi"
+    if not with_font:
+        return f'<div class="{base_class}"><span class="hanzi-standard" lang="zh-Hans">{{{{Hanzi}}}}</span></div>'
+    return (
+        f'<div class="{base_class} hanzi-comparison">\n'
+        '    <span class="hanzi-standard" lang="zh-Hans">{{Hanzi}}</span>\n'
+        '    <span class="hanzi-separator" aria-hidden="true">│</span>\n'
+        '    <span class="hanzi-handwritten" lang="zh-Hans" aria-hidden="true">{{Hanzi}}</span>\n'
+        '  </div>'
+    )
+
+
+def _render_css(
+    names: dict[str, str],
+    *,
+    require_hashed: bool,
+    with_font: bool,
+) -> str:
+    css = read_template("style.css")
+    if not with_font:
+        css = re.sub(r"@font-face\s*\{[^}]*\}\s*", "", css, count=1)
+        css = re.sub(r"\.hanzi-handwritten\s*\{[^}]*\}\s*", "", css, count=1)
+        return css
+
+    font_hashed = names.get("_handwriting.woff2")
+    if font_hashed:
+        css = css.replace('url("_handwriting.woff2")', f'url("{font_hashed}")')
+        suffix = Path(font_hashed).suffix.lower()
+        fmt = FONT_FORMAT_BY_SUFFIX.get(suffix, "woff2")
+        css = css.replace('format("woff2")', f'format("{fmt}")')
+        font_tag = re.sub(r"[^0-9a-f]", "", Path(font_hashed).stem.rsplit("-", 1)[-1]) or "custom"
+        css = css.replace('"Anki KaiTi"', f'"Anki Handwriting {font_tag}"')
+    elif require_hashed:
+        raise RuntimeError("В style.css не подставлены медиафайлы: _handwriting.woff2")
+
+    if require_hashed:
+        unresolved_css = [plain for plain in TEMPLATE_MEDIA_NAMES if f'url("{plain}")' in css]
+        if unresolved_css:
+            raise RuntimeError(f"В style.css не подставлены медиафайлы: {', '.join(unresolved_css)}")
+    return css
+
+
+def create_model(
+    media: list[Path] | None,
+    *,
+    course: CourseConfig,
+) -> genanki.Model:
+    with_font = course.font_path is not None
+    names = media_names(media or [])
+    require_hashed = media is not None
+
+    def template(name: str) -> str:
+        text = read_template(name)
+        text = text.replace("__HANZI_DISPLAY_PROMPT__", _hanzi_display_html("prompt", with_font=with_font))
+        text = text.replace("__HANZI_DISPLAY_ANSWER__", _hanzi_display_html("answer", with_font=with_font))
+        text = text.replace("__COURSE_ID__", html.escape(course.course_id, quote=False))
+        for plain, hashed in names.items():
+            text = text.replace(f'src="{plain}"', f'src="{hashed}"')
+            text = text.replace(f'data-src="{plain}"', f'data-src="{hashed}"')
+        if require_hashed:
+            unresolved = [
+                plain
+                for plain in TEMPLATE_MEDIA_NAMES
+                if f'src="{plain}"' in text or f'data-src="{plain}"' in text
+            ]
+            if unresolved:
+                raise RuntimeError(f"В шаблоне {name} не подставлены медиафайлы: {', '.join(unresolved)}")
+        return text.replace("__DECK_VERSION__", course.version)
+
+    css = _render_css(names, require_hashed=require_hashed, with_font=with_font)
+    return genanki.Model(
+        course_model_id(course),
+        course_model_name(course),
+        fields=[{"name": name} for name in UNIVERSAL_FIELDS],
+        templates=[
+            {
+                "name": "Russian → Chinese",
+                "qfmt": template("ru_to_zh_front.html"),
+                "afmt": template("ru_to_zh_back.html"),
+            },
+            {
+                "name": "Chinese → Russian",
+                "qfmt": template("zh_to_ru_front.html"),
+                "afmt": template("zh_to_ru_back.html"),
+            },
+        ],
+        css=css,
+        model_type=genanki.Model.FRONT_BACK,
+    )
+
+
+def stable_guid(uid: str, *, namespace: str) -> str:
+    return genanki.guid_for(namespace, uid)
+
+
+def _audio_button_html(filename: str) -> str:
+    escaped = html.escape(filename, quote=True)
+    return (
+        '<div class="pronunciation-audio">Произношение: '
+        '<button type="button" class="pronunciation-play" '
+        'aria-label="Воспроизвести произношение">▶</button>'
+        f'<audio preload="none" src="{escaped}"></audio></div>'
+    )
+
+
+def _sanitize_tag(value: str) -> str:
+    return re.sub(r"\s+", "_", value.strip())
+
+
+def create_deck(
+    records: list[CardRecord],
+    deck_id: int,
+    deck_name: str,
+    model: genanki.Model,
+    audio_files: dict[str, AudioFile] | None = None,
+    *,
+    translation_deck_id: int,
+    course: CourseConfig,
+) -> genanki.Deck:
+    writing_enabled = "writing" in course.directions
+    translation_enabled = "translation" in course.directions
+
+    deck = genanki.Deck(deck_id, deck_name)
+    for position, record in enumerate(records, start=1):
+        audio_html = (
+            _audio_button_html(audio_files[record.uid].path.name)
+            if audio_files and record.uid in audio_files
+            else ""
+        )
+        writing_target = effective_writing_target(record) if writing_enabled else ""
+        tags = [f"kind::{record.kind}"]
+        if record.group:
+            tags.append(f"group::{_sanitize_tag(record.group)}")
+        note = genanki.Note(
+            model=model,
+            fields=[
+                html.escape(record.uid, quote=False),
+                html.escape(record.hanzi, quote=False),
+                html.escape(writing_target, quote=False),
+                html.escape(record.pinyin, quote=False),
+                html.escape(effective_pinyin_accepted(record), quote=False),
+                html.escape(record.russian, quote=False),
+                html.escape(effective_russian_accepted(record), quote=False),
+                html.escape(record.context, quote=False),
+                html.escape(record.notes, quote=False),
+                audio_html,
+                "1" if translation_enabled else "",
+            ],
+            tags=tags,
+            guid=course_guid(course, record.uid),
+        )
+        note.cards = [
+            RoutedCard(card, deck_id if card.ord == 0 else translation_deck_id, due=position)
+            for card in note.cards
+        ]
+        deck.add_note(note)
+    return deck
+
+
+def build_shared_media(
+    records: list[CardRecord],
+    assets_dir: Path = DEFAULT_OUTPUT,
+    *,
+    course: CourseConfig,
+    data_package: Path = DATA_PACKAGE,
+) -> list[Path]:
+    """Build shared JS/CSS/font assets once for all packages of a course."""
+    writing_enabled = "writing" in course.directions
+    media = build_assets(
+        records,
+        output_dir=assets_dir,
+        data_package=data_package,
+        card_script=resolve_card_script(),
+        strict_all_hanzi=False,
+        writing_enabled=writing_enabled,
+    )
+    if course.font_path is not None:
+        media.append(build_font_asset(records, output_dir=assets_dir, font_path=course.font_path))
+    return media
+
+
+def build_package(
+    deck_specs: list[tuple[list[CardRecord], int, str]],
+    output_path: Path,
+    asset_records: list[CardRecord] | None = None,
+    audio_files: dict[str, AudioFile] | None = None,
+    *,
+    translation_decks: dict[int, tuple[int, str]],
+    assets_dir: Path = DEFAULT_OUTPUT,
+    shared_media: list[Path] | None = None,
+    course: CourseConfig,
+) -> Path:
+    """Build a package; all packages of one course share one note type and stroke data."""
+    records = [record for deck_records, _, _ in deck_specs for record in deck_records]
+    if not records:
+        raise ValidationError("Нельзя собрать пакет без записей")
+    uids = [record.uid for record in records]
+    if len(uids) != len(set(uids)):
+        raise ValidationError("Одна запись попала в несколько наборов одного пакета")
+    media = (
+        list(shared_media)
+        if shared_media is not None
+        else build_shared_media(asset_records or records, assets_dir=assets_dir, course=course)
+    )
+    package_audio = [audio_files[record.uid].path for record in records if audio_files and record.uid in audio_files]
+    media.extend(dict.fromkeys(package_audio))
+    model = create_model(media, course=course)
+    writing_enabled = "writing" in course.directions
+    translation_enabled = "translation" in course.directions
+
+    decks = []
+    for deck_records, deck_id, deck_name in deck_specs:
+        translation_id, translation_name = translation_decks[deck_id]
+        has_writing_cards = writing_enabled and any(effective_writing_target(record) for record in deck_records)
+        if has_writing_cards:
+            primary_deck = create_deck(
+                deck_records,
+                deck_id,
+                deck_name,
+                model,
+                audio_files,
+                translation_deck_id=translation_id,
+                course=course,
+            )
+            decks.append(primary_deck)
+            if translation_enabled:
+                # Запись сериализуется только один раз; вторая колода содержит её ord=1.
+                decks.append(genanki.Deck(translation_id, translation_name))
+        else:
+            decks.append(
+                create_deck(
+                    deck_records,
+                    translation_id,
+                    translation_name,
+                    model,
+                    audio_files,
+                    translation_deck_id=translation_id,
+                    course=course,
+                )
+            )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    genanki.Package(decks, media_files=[str(path) for path in media]).write_to_file(str(output_path))
+    if not output_path.is_file() or output_path.stat().st_size == 0:
+        raise RuntimeError(f"Сборка не создала непустой файл {output_path}")
+    return output_path

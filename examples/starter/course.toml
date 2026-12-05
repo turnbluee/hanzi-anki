@@ -1,0 +1,18 @@
+schema_version = 1
+course_id = "38a0a13c-89e6-41f0-ad70-742c8bbcce92"
+name = "Стартовый курс китайского"
+version = "1.0.0"
+deck_root = "Стартовый курс китайского [38a0a13c]"
+source = "cards.tsv"
+directions = ["writing", "translation"]
+
+[layout]
+group_subdecks = true
+group_packages = false
+
+[validation]
+error_codes = ["ambiguous-prompt", "ambiguous-hanzi", "duplicate-accepted"]
+
+# Необязательно. Включает сравнение печатного и рукописного написания.
+# [font]
+# path = "fonts/handwriting.woff2"
