@@ -154,8 +154,15 @@
               <th class="col-group">Урок / группа</th>
               <th class="col-audio">Озвучка MP3</th>
               <th class="col-adv col-kind">Тип</th>
-              <th class="col-adv col-writing-target" title="Оставьте пустым — прописывается весь иероглиф. Для ключей через / укажите один знак (например, 亻 для 人 / 亻), а чтобы отключить пропись на этой карточке, поставьте дефис (-).">
-                Что прописывать <span class="help-dot" aria-hidden="true">?</span>
+              <th class="col-adv col-writing-target">
+                Что прописывать
+                <button
+                  id="help-writing-target"
+                  class="help-dot"
+                  type="button"
+                  aria-label="Подсказка: что прописывать"
+                  data-tooltip="Оставьте пустым — прописывается весь иероглиф. Для ключей через «/» укажите один знак (например, 亻 для 人 / 亻). Поставьте дефис «-», чтобы отключить пропись для этой карточки."
+                >?</button>
               </th>
               <th class="col-adv col-pinyin-acc">Доп. pinyin</th>
               <th class="col-adv col-russian-acc">Синонимы (через |)</th>
@@ -231,6 +238,7 @@
     </form>
   </dialog>
 
+  <div id="floating-tooltip" class="floating-tooltip" role="tooltip" hidden></div>
   <input id="row-audio-picker" type="file" accept=".mp3,audio/mpeg" hidden />
   <audio id="audio-preview" hidden></audio>
 

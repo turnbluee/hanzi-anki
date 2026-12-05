@@ -108,6 +108,7 @@ const el = {
   btnPasteApply: document.getElementById("btn-paste-apply"),
   rowAudioPicker: document.getElementById("row-audio-picker"),
   audioPreview: document.getElementById("audio-preview"),
+  floatingTooltip: document.getElementById("floating-tooltip"),
 };
 
 // Тема оформления
@@ -147,8 +148,13 @@ function saveDraft() {
 }
 
 function setEngineStatus(stage, message) {
+  if (stage === "ready") {
+    el.engineBadge.hidden = true;
+    return;
+  }
+  el.engineBadge.hidden = false;
   el.engineStatus.textContent = message;
-  el.engineBadge.className = `badge badge-${stage === "ready" ? "ready" : stage === "error" ? "error" : "loading"}`;
+  el.engineBadge.className = `badge badge-${stage === "error" ? "error" : "loading"}`;
 }
 
 function updateActionButtons() {
@@ -855,6 +861,56 @@ el.inputOpenZip.addEventListener("change", async () => {
     renderSimpleError(err.message);
   }
 });
+
+// Всплывающие подсказки для кнопок "?" (работают по наведению, фокусу и клику, не обрезаются таблицей)
+let tooltipAnchor = null;
+
+function showTooltip(anchor) {
+  const text = anchor.getAttribute("data-tooltip");
+  if (!text) return;
+  tooltipAnchor = anchor;
+  el.floatingTooltip.textContent = text;
+  el.floatingTooltip.hidden = false;
+  const rect = anchor.getBoundingClientRect();
+  const tipRect = el.floatingTooltip.getBoundingClientRect();
+  const left = Math.min(
+    Math.max(12, rect.left + rect.width / 2 - tipRect.width / 2),
+    window.innerWidth - tipRect.width - 12
+  );
+  const top = rect.bottom + 8 + tipRect.height <= window.innerHeight
+    ? rect.bottom + 8
+    : Math.max(12, rect.top - tipRect.height - 8);
+  el.floatingTooltip.style.left = `${Math.round(left)}px`;
+  el.floatingTooltip.style.top = `${Math.round(top)}px`;
+}
+
+function hideTooltip() {
+  tooltipAnchor = null;
+  el.floatingTooltip.hidden = true;
+}
+
+for (const trigger of document.querySelectorAll("[data-tooltip]")) {
+  trigger.addEventListener("mouseenter", () => showTooltip(trigger));
+  trigger.addEventListener("focus", () => showTooltip(trigger));
+  trigger.addEventListener("mouseleave", () => {
+    if (tooltipAnchor === trigger) hideTooltip();
+  });
+  trigger.addEventListener("blur", () => {
+    if (tooltipAnchor === trigger) hideTooltip();
+  });
+  trigger.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (tooltipAnchor === trigger && !el.floatingTooltip.hidden) hideTooltip();
+    else showTooltip(trigger);
+  });
+}
+
+document.addEventListener("click", (event) => {
+  if (tooltipAnchor && !tooltipAnchor.contains(event.target)) {
+    hideTooltip();
+  }
+});
+window.addEventListener("scroll", hideTooltip, true);
 
 // Инициализация UI и запуск Pyodide в фоне
 syncSettingsToDom();
