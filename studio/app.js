@@ -28,26 +28,85 @@ function defaultState() {
     version: "1.0.0",
     deck_root: `Мой китайский [${cid.slice(0, 8)}]`,
     deck_root_custom: false,
+    package_name: "",
     directions: ["writing", "translation"],
     layout: {
       group_subdecks: true,
       group_packages: false,
+      package_names: {},
     },
+    validation: {
+      require_audio: false,
+      error_codes: [],
+    },
+    audio_manifest: "",
     strict: false,
     use_kaiti: false,
     rows: createStarterRows(),
   };
 }
 
+function sanitizeRow(raw) {
+  const base = emptyRow("");
+  if (!raw || typeof raw !== "object") return base;
+  for (const key of Object.keys(base)) {
+    if (raw[key] !== undefined && raw[key] !== null) {
+      base[key] = String(raw[key]);
+    }
+  }
+  if (!base.kind) base.kind = "word";
+  return base;
+}
+
 function loadDraftState() {
+  const fallback = defaultState();
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return defaultState();
+    if (!raw) return fallback;
     const parsed = JSON.parse(raw);
-    if (!parsed || !Array.isArray(parsed.rows)) return defaultState();
-    return { ...defaultState(), ...parsed };
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.rows)) return fallback;
+    const cid = typeof parsed.course_id === "string" && parsed.course_id.trim()
+      ? parsed.course_id.trim()
+      : fallback.course_id;
+    const name = typeof parsed.name === "string" ? parsed.name : fallback.name;
+    const version = typeof parsed.version === "string" ? parsed.version : fallback.version;
+    const deckRoot = typeof parsed.deck_root === "string" && parsed.deck_root.trim()
+      ? parsed.deck_root
+      : `${name.trim() || "Мой китайский"} [${cid.slice(0, 8)}]`;
+    const directions = Array.isArray(parsed.directions)
+      ? parsed.directions.filter((d) => d === "writing" || d === "translation")
+      : fallback.directions;
+    const rawLayout = parsed.layout && typeof parsed.layout === "object" ? parsed.layout : {};
+    const rawPkgNames = rawLayout.package_names && typeof rawLayout.package_names === "object" && !Array.isArray(rawLayout.package_names)
+      ? rawLayout.package_names
+      : {};
+    const rawVal = parsed.validation && typeof parsed.validation === "object" ? parsed.validation : {};
+    const rows = parsed.rows.filter((r) => r && typeof r === "object").map(sanitizeRow);
+    return {
+      ...fallback,
+      course_id: cid,
+      name,
+      version,
+      deck_root: deckRoot,
+      deck_root_custom: Boolean(parsed.deck_root_custom),
+      package_name: typeof parsed.package_name === "string" ? parsed.package_name : "",
+      directions,
+      layout: {
+        group_subdecks: rawLayout.group_subdecks !== undefined ? Boolean(rawLayout.group_subdecks) : true,
+        group_packages: Boolean(rawLayout.group_packages),
+        package_names: { ...rawPkgNames },
+      },
+      validation: {
+        require_audio: Boolean(rawVal.require_audio),
+        error_codes: Array.isArray(rawVal.error_codes) ? rawVal.error_codes.map(String) : [],
+      },
+      audio_manifest: typeof parsed.audio_manifest === "string" ? parsed.audio_manifest : "",
+      strict: Boolean(parsed.strict),
+      use_kaiti: Boolean(parsed.use_kaiti),
+      rows: rows.length ? rows : fallback.rows,
+    };
   } catch {
-    return defaultState();
+    return fallback;
   }
 }
 
@@ -59,9 +118,12 @@ let fontStore = null; // { name: string, bytes: Uint8Array } | null
 let builtinKaitiConfig = { path: null, label: "KaiTi" };
 let builtinKaitiCache = null; // { name: string, bytes: Uint8Array } | null
 let lastDiagnostics = { errorLines: new Set(), warnLines: new Set(), errorUids: new Set(), warnUids: new Set() };
-let activeAudioRowIdx = -1;
+let activeAudioRow = null;
+let audioUrlAbortController = null;
+let isFetchingAudioUrl = false;
 let engineReady = false;
 let busy = false;
+let saveDraftTimer = null;
 
 // DOM-элементы
 const el = {
@@ -143,11 +205,49 @@ el.btnTheme.addEventListener("click", () => {
   applyTheme(next);
 });
 
-function saveDraft() {
+function flushDraft() {
+  if (saveDraftTimer !== null) {
+    clearTimeout(saveDraftTimer);
+    saveDraftTimer = null;
+  }
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   } catch {
     // ignore quota errors
+  }
+}
+
+function saveDraft(immediate = false) {
+  if (immediate) {
+    flushDraft();
+    return;
+  }
+  if (saveDraftTimer !== null) clearTimeout(saveDraftTimer);
+  saveDraftTimer = setTimeout(flushDraft, 150);
+}
+
+window.addEventListener("beforeunload", flushDraft);
+
+function clearDiagnostics() {
+  lastDiagnostics = { errorLines: new Set(), warnLines: new Set(), errorUids: new Set(), warnUids: new Set() };
+  el.reportBox.hidden = true;
+}
+
+function pruneUnusedAudio() {
+  const referenced = new Set(state.rows.map((r) => r.audio).filter(Boolean));
+  for (const key of Array.from(audioStore.keys())) {
+    if (!referenced.has(key)) {
+      audioStore.delete(key);
+      const url = audioObjectUrls.get(key);
+      if (url) {
+        if (el.audioPreview.src === url) {
+          el.audioPreview.pause();
+          el.audioPreview.removeAttribute("src");
+        }
+        URL.revokeObjectURL(url);
+        audioObjectUrls.delete(key);
+      }
+    }
   }
 }
 
@@ -213,15 +313,22 @@ function buildProjectPayload() {
     name: state.name.trim() || "Мой китайский",
     version: state.version.trim() || "1.0.0",
     deck_root: state.deck_root.trim() || `${state.name.trim() || "Мой китайский"} [${state.course_id.slice(0, 8)}]`,
+    package_name: (state.package_name || "").trim(),
     directions: dirs,
     layout: {
       group_subdecks: Boolean(state.layout.group_subdecks),
       group_packages: Boolean(state.layout.group_packages),
+      package_names: state.layout.package_names && typeof state.layout.package_names === "object"
+        ? { ...state.layout.package_names }
+        : {},
     },
     validation: {
-      require_audio: false,
-      error_codes: [],
+      require_audio: Boolean(state.validation && state.validation.require_audio),
+      error_codes: Array.isArray(state.validation && state.validation.error_codes)
+        ? [...state.validation.error_codes]
+        : [],
     },
+    audio_manifest: (state.audio_manifest || "").trim(),
     strict: Boolean(state.strict),
     rows,
   };
@@ -280,7 +387,7 @@ function renderTable() {
     tdNum.textContent = String(index + 1);
     tr.appendChild(tdNum);
 
-    const makeInputCell = (field, cls, placeholder, adv = false) => {
+    const makeInputCell = (field, cls, placeholder, ariaLabel, adv = false) => {
       const td = document.createElement("td");
       if (adv) td.className = "col-adv";
       const input = document.createElement("input");
@@ -288,6 +395,7 @@ function renderTable() {
       input.className = cls;
       input.value = row[field] || "";
       input.placeholder = placeholder;
+      input.setAttribute("aria-label", `${ariaLabel} (строка ${index + 1})`);
       input.addEventListener("input", () => {
         row[field] = input.value;
         saveDraft();
@@ -296,11 +404,11 @@ function renderTable() {
       return td;
     };
 
-    tr.appendChild(makeInputCell("uid", "input-uid", "card-001"));
-    tr.appendChild(makeInputCell("hanzi", "input-hanzi", "你好"));
-    tr.appendChild(makeInputCell("pinyin", "input-pinyin", "ni3hao3"));
-    tr.appendChild(makeInputCell("russian", "input-russian", "привет"));
-    tr.appendChild(makeInputCell("group", "input-group", "Урок 1"));
+    tr.appendChild(makeInputCell("uid", "input-uid", "card-001", "UID"));
+    tr.appendChild(makeInputCell("hanzi", "input-hanzi", "你好", "Иероглиф"));
+    tr.appendChild(makeInputCell("pinyin", "input-pinyin", "ni3hao3", "Pinyin"));
+    tr.appendChild(makeInputCell("russian", "input-russian", "привет", "Перевод"));
+    tr.appendChild(makeInputCell("group", "input-group", "Урок 1", "Урок / группа"));
 
     // Аудио
     const tdAudio = document.createElement("td");
@@ -316,6 +424,7 @@ function renderTable() {
       playBtn.className = "icon-mini";
       playBtn.textContent = "▶";
       playBtn.title = "Прослушать";
+      playBtn.setAttribute("aria-label", `Прослушать озвучку строки ${index + 1}`);
       playBtn.addEventListener("click", () => playRowAudio(row.audio));
 
       const nameSpan = document.createElement("span");
@@ -328,9 +437,11 @@ function renderTable() {
       delBtn.className = "icon-mini";
       delBtn.textContent = "×";
       delBtn.title = "Убрать аудио";
+      delBtn.setAttribute("aria-label", `Убрать аудио строки ${index + 1}`);
       delBtn.addEventListener("click", () => {
         row.audio = "";
-        saveDraft();
+        pruneUnusedAudio();
+        saveDraft(true);
         renderTable();
       });
       chip.append(playBtn, nameSpan, delBtn);
@@ -342,7 +453,7 @@ function renderTable() {
       pickBtn.textContent = "+ MP3";
       pickBtn.title = "Прикрепить локальный MP3-файл";
       pickBtn.addEventListener("click", () => {
-        activeAudioRowIdx = index;
+        activeAudioRow = row;
         el.rowAudioPicker.value = "";
         el.rowAudioPicker.click();
       });
@@ -353,7 +464,12 @@ function renderTable() {
       urlBtn.textContent = "URL";
       urlBtn.title = "Загрузить MP3 по прямой ссылке";
       urlBtn.addEventListener("click", () => {
-        activeAudioRowIdx = index;
+        if (audioUrlAbortController) {
+          audioUrlAbortController.abort();
+          audioUrlAbortController = null;
+        }
+        isFetchingAudioUrl = false;
+        activeAudioRow = row;
         el.audioUrlInput.value = "";
         el.audioUrlError.hidden = true;
         el.audioUrlError.textContent = "";
@@ -373,6 +489,7 @@ function renderTable() {
     tdKind.className = "col-adv col-kind";
     const selectKind = document.createElement("select");
     selectKind.className = "input-kind";
+    selectKind.setAttribute("aria-label", `Тип карточки (строка ${index + 1})`);
     for (const [val, label] of [["word", "слово"], ["radical", "ключ"]]) {
       const opt = document.createElement("option");
       opt.value = val;
@@ -382,16 +499,16 @@ function renderTable() {
     }
     selectKind.addEventListener("change", () => {
       row.kind = selectKind.value;
-      saveDraft();
+      saveDraft(true);
     });
     tdKind.appendChild(selectKind);
     tr.appendChild(tdKind);
 
-    tr.appendChild(makeInputCell("writing_target", "input-writing-target", "авто (или -)", true));
-    tr.appendChild(makeInputCell("pinyin_accepted", "input-pinyin-acc", "shui2", true));
-    tr.appendChild(makeInputCell("russian_accepted", "input-russian-acc", "синоним1|синоним2", true));
-    tr.appendChild(makeInputCell("context", "input-context", "уточнение", true));
-    tr.appendChild(makeInputCell("notes", "input-notes", "пояснение на обороте", true));
+    tr.appendChild(makeInputCell("writing_target", "input-writing-target", "авто (или -)", "Что прописывать", true));
+    tr.appendChild(makeInputCell("pinyin_accepted", "input-pinyin-acc", "shui2", "Доп. pinyin", true));
+    tr.appendChild(makeInputCell("russian_accepted", "input-russian-acc", "синоним1|синоним2", "Синонимы", true));
+    tr.appendChild(makeInputCell("context", "input-context", "уточнение", "Контекст", true));
+    tr.appendChild(makeInputCell("notes", "input-notes", "пояснение на обороте", "Заметки", true));
 
     // Действия строки
     const tdAct = document.createElement("td");
@@ -401,11 +518,13 @@ function renderTable() {
     dupBtn.className = "icon-mini";
     dupBtn.textContent = "⧉";
     dupBtn.title = "Дублировать строку";
+    dupBtn.setAttribute("aria-label", `Дублировать строку ${index + 1}`);
     dupBtn.addEventListener("click", () => {
       const used = new Set(state.rows.map((r) => r.uid).filter(Boolean));
       const copy = { ...row, uid: slugifyUid(row.pinyin || row.uid, state.rows.length + 1, used) };
       state.rows.splice(index + 1, 0, copy);
-      saveDraft();
+      clearDiagnostics();
+      saveDraft(true);
       renderTable();
     });
 
@@ -414,9 +533,12 @@ function renderTable() {
     delRowBtn.className = "icon-mini danger-text";
     delRowBtn.textContent = "✕";
     delRowBtn.title = "Удалить строку";
+    delRowBtn.setAttribute("aria-label", `Удалить строку ${index + 1}`);
     delRowBtn.addEventListener("click", () => {
       state.rows.splice(index, 1);
-      saveDraft();
+      pruneUnusedAudio();
+      clearDiagnostics();
+      saveDraft(true);
       renderTable();
     });
     tdAct.append(dupBtn, delRowBtn);
@@ -522,7 +644,13 @@ function renderReport(report, extraSuccessText = "") {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "report-jump";
-      const where = item.uid ? ` [${item.uid}]` : item.line ? ` (строка ${item.line - 1})` : "";
+      const where = item.uid
+        ? ` [${item.uid}]`
+        : item.line === 1
+          ? " (заголовок)"
+          : item.line
+            ? ` (строка ${item.line - 1})`
+            : "";
       btn.textContent = `${prefix}${where}: ${item.message}`;
       btn.addEventListener("click", () => focusRowByDiag(item));
       li.appendChild(btn);
@@ -562,8 +690,26 @@ worker.onmessage = (event) => {
   else handler.reject(new Error(msg.error || "Неизвестная ошибка движка"));
 };
 
+function failAllPendingRequests(message) {
+  for (const handler of pendingRequests.values()) {
+    handler.reject(new Error(message));
+  }
+  pendingRequests.clear();
+  busy = false;
+  engineReady = false;
+  updateActionButtons();
+}
+
 worker.onerror = (err) => {
-  setEngineStatus("error", `Сбой воркера: ${err.message || "ошибка загрузки"}`);
+  const message = `Сбой воркера: ${(err && err.message) || "ошибка загрузки"}`;
+  setEngineStatus("error", message);
+  failAllPendingRequests(message);
+};
+
+worker.onmessageerror = () => {
+  const message = "Сбой обмена данными с Python-воркером";
+  setEngineStatus("error", message);
+  failAllPendingRequests(message);
 };
 
 function callWorker(action, payload) {
@@ -667,11 +813,19 @@ el.btnPickFont.addEventListener("click", () => {
 el.inputFont.addEventListener("change", async () => {
   const file = el.inputFont.files && el.inputFont.files[0];
   if (!file) return;
-  const buf = await file.arrayBuffer();
-  fontStore = { name: file.name, bytes: new Uint8Array(buf) };
-  state.use_kaiti = false;
-  syncSettingsToDom();
-  saveDraft();
+  if (file.size === 0) {
+    renderSimpleError("Выбранный файл шрифта пуст (0 байт).");
+    return;
+  }
+  try {
+    const buf = await file.arrayBuffer();
+    fontStore = { name: file.name, bytes: new Uint8Array(buf) };
+    state.use_kaiti = false;
+    syncSettingsToDom();
+    saveDraft(true);
+  } catch (err) {
+    renderSimpleError(`Не удалось прочитать файл шрифта: ${err.message || err}`);
+  }
 });
 
 el.btnClearFont.addEventListener("click", () => {
@@ -702,27 +856,56 @@ function addEmptyRow() {
 el.btnAddRow.addEventListener("click", addEmptyRow);
 el.btnAddRowBottom.addEventListener("click", addEmptyRow);
 
-function attachAudioBytes(rowIndex, rawName, bytes) {
-  const row = state.rows[rowIndex];
-  if (!row) return;
-  const safeName = rawName.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._]+/, "") || "clip.mp3";
-  const filename = safeName.toLowerCase().endsWith(".mp3") ? safeName : `${safeName}.mp3`;
-  const key = `audio/${filename}`;
+function uniqueAudioKey(targetRow, rawName) {
+  const baseName = String(rawName || "").replace(/\\/g, "/").split("/").pop() || "";
+  const withoutExt = baseName.replace(/\.mp3$/i, "");
+  const cleanStem = withoutExt.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._]+|[._]+$/g, "");
+  const uidStem = String((targetRow && targetRow.uid) || "")
+    .replace(/[^A-Za-z0-9._-]+/g, "_")
+    .replace(/^[._]+|[._]+$/g, "");
+  const stem = cleanStem || uidStem || "clip";
+  const taken = new Set(
+    Array.from(audioStore.keys())
+      .filter((k) => k !== (targetRow && targetRow.audio))
+      .map((k) => k.toLowerCase())
+  );
+  let candidate = `audio/${stem}.mp3`;
+  let counter = 2;
+  while (taken.has(candidate.toLowerCase())) {
+    candidate = `audio/${stem}-${counter}.mp3`;
+    counter += 1;
+  }
+  return candidate;
+}
+
+function attachAudioBytes(targetRow, rawName, bytes) {
+  if (!targetRow || !state.rows.includes(targetRow)) return;
+  const key = uniqueAudioKey(targetRow, rawName);
   audioStore.set(key, bytes);
   if (audioObjectUrls.has(key)) {
     URL.revokeObjectURL(audioObjectUrls.get(key));
     audioObjectUrls.delete(key);
   }
-  row.audio = key;
-  saveDraft();
+  targetRow.audio = key;
+  pruneUnusedAudio();
+  saveDraft(true);
   renderTable();
 }
 
 el.rowAudioPicker.addEventListener("change", async () => {
+  const targetRow = activeAudioRow;
   const file = el.rowAudioPicker.files && el.rowAudioPicker.files[0];
-  if (!file || activeAudioRowIdx < 0 || !state.rows[activeAudioRowIdx]) return;
-  const buf = await file.arrayBuffer();
-  attachAudioBytes(activeAudioRowIdx, file.name, new Uint8Array(buf));
+  if (!file || !targetRow || !state.rows.includes(targetRow)) return;
+  if (file.size === 0) {
+    renderSimpleError("Выбранный MP3-файл пуст (0 байт).");
+    return;
+  }
+  try {
+    const buf = await file.arrayBuffer();
+    attachAudioBytes(targetRow, file.name, new Uint8Array(buf));
+  } catch (err) {
+    renderSimpleError(`Не удалось прочитать MP3-файл: ${err.message || err}`);
+  }
 });
 
 function showAudioUrlError(message, fallbackUrl = "") {
@@ -739,7 +922,32 @@ function showAudioUrlError(message, fallbackUrl = "") {
   }
 }
 
+function looksLikeMp3Bytes(bytes) {
+  if (bytes.byteLength < 4) return false;
+  // ID3v2 header ("ID3")
+  if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) return true;
+  // MPEG audio frame sync (11 set bits: 0xFF 0xE0..0xFF, valid layer != 00)
+  if (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0 && (bytes[1] & 0x06) !== 0x00) return true;
+  return false;
+}
+
+el.audioUrlDialog.addEventListener("close", () => {
+  if (audioUrlAbortController) {
+    audioUrlAbortController.abort();
+    audioUrlAbortController = null;
+  }
+  isFetchingAudioUrl = false;
+  el.btnAudioUrlFetch.disabled = false;
+  el.btnAudioUrlFetch.textContent = "Загрузить MP3";
+});
+
 async function fetchAudioFromUrl() {
+  if (isFetchingAudioUrl) return;
+  const targetRow = activeAudioRow;
+  if (!targetRow || !state.rows.includes(targetRow)) {
+    el.audioUrlDialog.close();
+    return;
+  }
   const rawUrl = el.audioUrlInput.value.trim();
   el.audioUrlError.hidden = true;
   if (!rawUrl) {
@@ -758,10 +966,14 @@ async function fetchAudioFromUrl() {
     return;
   }
 
+  const controller = new AbortController();
+  audioUrlAbortController = controller;
+  isFetchingAudioUrl = true;
   el.btnAudioUrlFetch.disabled = true;
   el.btnAudioUrlFetch.textContent = "Загружаю...";
   try {
-    const res = await fetch(parsed.href, { mode: "cors" });
+    const res = await fetch(parsed.href, { mode: "cors", signal: controller.signal });
+    if (controller.signal.aborted) return;
     if (!res.ok) {
       showAudioUrlError(
         `Сервер вернул ошибку ${res.status}. Попробуйте скачать файл вручную и прикрепить кнопкой «+ MP3».`,
@@ -777,7 +989,25 @@ async function fetchAudioFromUrl() {
       );
       return;
     }
+    if (
+      contentType.startsWith("text/") ||
+      contentType.includes("application/json") ||
+      contentType.includes("xml") ||
+      contentType.startsWith("image/")
+    ) {
+      showAudioUrlError(
+        `По ссылке вернулся ответ типа ${contentType.split(";")[0]}, а не MP3-аудио.`,
+        parsed.href
+      );
+      return;
+    }
+    const contentLength = Number(res.headers.get("content-length") || "0");
+    if (Number.isFinite(contentLength) && contentLength > 10 * 1024 * 1024) {
+      showAudioUrlError("Файл больше 10 МБ — для карточки Anki используйте более короткий MP3.");
+      return;
+    }
     const buf = await res.arrayBuffer();
+    if (controller.signal.aborted) return;
     const bytes = new Uint8Array(buf);
     if (bytes.byteLength < 128) {
       showAudioUrlError("Файл слишком маленький и не похож на MP3.");
@@ -787,23 +1017,37 @@ async function fetchAudioFromUrl() {
       showAudioUrlError("Файл больше 10 МБ — для карточки Anki используйте более короткий MP3.");
       return;
     }
-    const head = new TextDecoder("ascii", { fatal: false }).decode(bytes.slice(0, 32)).trimStart().toLowerCase();
-    if (head.startsWith("<!doctype") || head.startsWith("<html")) {
-      showAudioUrlError("По ссылке вернулась HTML-страница вместо MP3-файла.", parsed.href);
+    const head = new TextDecoder("ascii", { fatal: false }).decode(bytes.slice(0, 64)).trimStart().toLowerCase();
+    if (head.startsWith("<!doctype") || head.startsWith("<html") || head.startsWith("<?xml") || head.startsWith("{")) {
+      showAudioUrlError("По ссылке вернулась веб-страница или JSON вместо MP3-файла.", parsed.href);
       return;
     }
-    const urlBasename = decodeURIComponent(parsed.pathname.split("/").pop() || "").trim();
-    const fallbackStem = (state.rows[activeAudioRowIdx] && state.rows[activeAudioRowIdx].uid) || "clip";
-    attachAudioBytes(activeAudioRowIdx, urlBasename || `${fallbackStem}.mp3`, bytes);
+    if (!contentType.startsWith("audio/") && !looksLikeMp3Bytes(bytes)) {
+      showAudioUrlError("Содержимое по ссылке не распознано как MP3-файл.", parsed.href);
+      return;
+    }
+    let urlBasename = "";
+    try {
+      urlBasename = decodeURIComponent(parsed.pathname.split("/").pop() || "").trim();
+    } catch {
+      urlBasename = (parsed.pathname.split("/").pop() || "").trim();
+    }
+    const fallbackStem = (targetRow && targetRow.uid) || "clip";
+    attachAudioBytes(targetRow, urlBasename || `${fallbackStem}.mp3`, bytes);
     el.audioUrlDialog.close();
-  } catch {
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
     showAudioUrlError(
       "Браузер не смог скачать файл напрямую: сайт не разрешает загрузку со сторонних страниц (ограничение CORS — так часто бывает на Forvo). Сохраните MP3 вручную и прикрепите кнопкой «+ MP3».",
       parsed.href
     );
   } finally {
-    el.btnAudioUrlFetch.disabled = false;
-    el.btnAudioUrlFetch.textContent = "Загрузить MP3";
+    if (audioUrlAbortController === controller) {
+      audioUrlAbortController = null;
+      isFetchingAudioUrl = false;
+      el.btnAudioUrlFetch.disabled = false;
+      el.btnAudioUrlFetch.textContent = "Загрузить MP3";
+    }
   }
 }
 
@@ -828,9 +1072,14 @@ el.btnPasteApply.addEventListener("click", () => {
     alert("Не удалось распознать строки. Вставьте хотя бы одну строку с иероглифом, пиньинем и переводом.");
     return;
   }
-  if (el.pasteReplace.checked) state.rows = parsed;
-  else state.rows.push(...parsed);
-  saveDraft();
+  if (el.pasteReplace.checked) {
+    state.rows = parsed;
+    pruneUnusedAudio();
+  } else {
+    state.rows.push(...parsed);
+  }
+  clearDiagnostics();
+  saveDraft(true);
   renderTable();
   el.pasteDialog.close();
 });
@@ -843,33 +1092,50 @@ el.btnUploadTsv.addEventListener("click", () => {
 el.inputUploadTsv.addEventListener("change", async () => {
   const file = el.inputUploadTsv.files && el.inputUploadTsv.files[0];
   if (!file) return;
-  const text = await file.text();
-  const parsed = parseTableText(text, []);
-  if (!parsed.length) {
-    renderSimpleError("Файл пуст или не содержит распознаваемых строк.");
-    return;
+  try {
+    const text = await file.text();
+    const parsed = parseTableText(text, []);
+    if (!parsed.length) {
+      renderSimpleError("Файл пуст или не содержит распознаваемых строк.");
+      return;
+    }
+    if (state.rows.length && !confirm(`Заменить текущую таблицу (${state.rows.length} строк) строками из ${file.name} (${parsed.length} строк)?`)) {
+      return;
+    }
+    state.rows = parsed;
+    pruneUnusedAudio();
+    clearDiagnostics();
+    saveDraft(true);
+    renderTable();
+  } catch (err) {
+    renderSimpleError(`Не удалось прочитать файл таблицы: ${err.message || err}`);
   }
-  state.rows = parsed;
-  saveDraft();
-  renderTable();
 });
 
 el.btnDownloadTsv.addEventListener("click", () => {
-  const tsv = serializeRowsToTsv(state.rows);
+  const exportRows = state.rows.map((row) => ({
+    ...row,
+    audio: row.audio && audioStore.has(row.audio) ? row.audio : "",
+  }));
+  const tsv = serializeRowsToTsv(exportRows);
   downloadBlob(new TextEncoder().encode(tsv), "cards.tsv", "text/tab-separated-values;charset=utf-8");
 });
 
 el.btnLoadStarter.addEventListener("click", () => {
   if (state.rows.length && !confirm("Заменить текущую таблицу стартовым примером из 6 карточек?")) return;
   state.rows = createStarterRows();
-  saveDraft();
+  pruneUnusedAudio();
+  clearDiagnostics();
+  saveDraft(true);
   renderTable();
 });
 
 el.btnClearRows.addEventListener("click", () => {
   if (state.rows.length && !confirm("Очистить все строки таблицы?")) return;
   state.rows = [emptyRow("card-001")];
-  saveDraft();
+  pruneUnusedAudio();
+  clearDiagnostics();
+  saveDraft(true);
   renderTable();
 });
 
@@ -962,13 +1228,27 @@ el.inputOpenZip.addEventListener("change", async () => {
         version: project.version,
         deck_root: project.deck_root || `${project.name} [${project.course_id.slice(0, 8)}]`,
         deck_root_custom: true,
-        directions: project.directions,
-        layout: project.layout,
+        package_name: project.package_name || "",
+        directions: Array.isArray(project.directions) ? project.directions : ["writing", "translation"],
+        layout: {
+          group_subdecks: project.layout ? Boolean(project.layout.group_subdecks) : true,
+          group_packages: project.layout ? Boolean(project.layout.group_packages) : false,
+          package_names: project.layout && project.layout.package_names && typeof project.layout.package_names === "object"
+            ? { ...project.layout.package_names }
+            : {},
+        },
+        validation: {
+          require_audio: project.validation ? Boolean(project.validation.require_audio) : false,
+          error_codes: project.validation && Array.isArray(project.validation.error_codes)
+            ? [...project.validation.error_codes]
+            : [],
+        },
+        audio_manifest: project.audio_manifest || "",
         strict: Boolean(project.strict),
-        rows: project.rows.length ? project.rows : [emptyRow("card-001")],
+        rows: project.rows.length ? project.rows.map(sanitizeRow) : [emptyRow("card-001")],
       });
       lastDiagnostics = { errorLines: new Set(), warnLines: new Set(), errorUids: new Set(), warnUids: new Set() };
-      saveDraft();
+      saveDraft(true);
       syncSettingsToDom();
       renderTable();
       el.reportBox.hidden = false;
@@ -980,46 +1260,65 @@ el.inputOpenZip.addEventListener("change", async () => {
   }
 });
 
-// Всплывающие подсказки для кнопок "?" (работают по наведению, фокусу и клику, не обрезаются таблицей)
+// Всплывающие подсказки для кнопок "?" (работают по наведению, фокусу и клику/тапу, не обрезаются таблицей)
 let tooltipAnchor = null;
+let tooltipPinned = false;
 
-function showTooltip(anchor) {
-  const text = anchor.getAttribute("data-tooltip");
-  if (!text) return;
-  tooltipAnchor = anchor;
-  el.floatingTooltip.textContent = text;
-  el.floatingTooltip.hidden = false;
+function positionTooltip(anchor) {
   const rect = anchor.getBoundingClientRect();
   const tipRect = el.floatingTooltip.getBoundingClientRect();
-  const left = Math.min(
-    Math.max(12, rect.left + rect.width / 2 - tipRect.width / 2),
-    window.innerWidth - tipRect.width - 12
-  );
+  const maxLeft = Math.max(8, window.innerWidth - tipRect.width - 8);
+  const left = Math.max(8, Math.min(rect.left + rect.width / 2 - tipRect.width / 2, maxLeft));
   const top = rect.bottom + 8 + tipRect.height <= window.innerHeight
     ? rect.bottom + 8
-    : Math.max(12, rect.top - tipRect.height - 8);
+    : Math.max(8, rect.top - tipRect.height - 8);
   el.floatingTooltip.style.left = `${Math.round(left)}px`;
   el.floatingTooltip.style.top = `${Math.round(top)}px`;
 }
 
+function showTooltip(anchor, { pin = false } = {}) {
+  const text = anchor.getAttribute("data-tooltip");
+  if (!text) return;
+  if (tooltipAnchor && tooltipAnchor !== anchor) {
+    tooltipAnchor.removeAttribute("aria-describedby");
+  }
+  tooltipAnchor = anchor;
+  if (pin) tooltipPinned = true;
+  anchor.setAttribute("aria-describedby", "floating-tooltip");
+  el.floatingTooltip.textContent = text;
+  el.floatingTooltip.hidden = false;
+  positionTooltip(anchor);
+}
+
 function hideTooltip() {
+  if (tooltipAnchor) {
+    tooltipAnchor.removeAttribute("aria-describedby");
+  }
   tooltipAnchor = null;
+  tooltipPinned = false;
   el.floatingTooltip.hidden = true;
 }
 
 for (const trigger of document.querySelectorAll("[data-tooltip]")) {
-  trigger.addEventListener("mouseenter", () => showTooltip(trigger));
-  trigger.addEventListener("focus", () => showTooltip(trigger));
+  trigger.addEventListener("mouseenter", () => {
+    if (!tooltipPinned) showTooltip(trigger);
+  });
+  trigger.addEventListener("focus", () => {
+    if (!tooltipPinned) showTooltip(trigger);
+  });
   trigger.addEventListener("mouseleave", () => {
-    if (tooltipAnchor === trigger) hideTooltip();
+    if (tooltipAnchor === trigger && !tooltipPinned) hideTooltip();
   });
   trigger.addEventListener("blur", () => {
-    if (tooltipAnchor === trigger) hideTooltip();
+    if (tooltipAnchor === trigger && !tooltipPinned) hideTooltip();
   });
   trigger.addEventListener("click", (event) => {
     event.stopPropagation();
-    if (tooltipAnchor === trigger && !el.floatingTooltip.hidden) hideTooltip();
-    else showTooltip(trigger);
+    if (tooltipAnchor === trigger && tooltipPinned) {
+      hideTooltip();
+    } else {
+      showTooltip(trigger, { pin: true });
+    }
   });
 }
 
@@ -1028,7 +1327,17 @@ document.addEventListener("click", (event) => {
     hideTooltip();
   }
 });
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && tooltipAnchor) {
+    hideTooltip();
+  }
+});
 window.addEventListener("scroll", hideTooltip, true);
+window.addEventListener("resize", () => {
+  if (tooltipAnchor && !el.floatingTooltip.hidden) {
+    positionTooltip(tooltipAnchor);
+  }
+});
 
 // Инициализация UI и запуск Pyodide в фоне
 syncSettingsToDom();

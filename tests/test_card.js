@@ -170,4 +170,20 @@ assert.equal(cards.checkPinyin("zhe4rde0", "zher4de0").ok, true);
 assert.match(cards.checkPinyin("zhe3r", "zher4").message, /тоны/);
 assert.equal(cards.checkPinyin("zhe4rr", "zhe4r").ok, false);
 
+// Non-QWERTY Latin keyboards (QWERTZ/AZERTY) keep native Latin letters in pinyin input.
+assert.equal(cards.keyInLayout(key("KeyZ", "y"), "en"), "y");
+assert.equal(cards.keyInLayout(key("KeyQ", "a"), "en"), "a");
+
+// Nasal syllabic interjections keep tone marks; syllable-boundary mismatch is not reported as tone-only.
+assert.equal(cards.numericPinyinToMarked("m2"), "ḿ");
+assert.equal(cards.numericPinyinToMarked("n2"), "ń");
+assert.equal(cards.numericPinyinToMarked("ng2"), "ńg");
+const boundaryMismatch = cards.checkPinyin("xian1", "xi1'an1");
+assert.equal(boundaryMismatch.ok, false);
+assert.equal(boundaryMismatch.message, "Неправильно");
+
+// Russian NFD decomposed ё/й match NFC.
+assert.equal(cards.checkRussian("е\u0308лка", "ёлка", "").ok, true);
+assert.equal(cards.checkRussian("чаи\u0306", "чай", "").ok, true);
+
 console.log("card.js: pinyin, layouts and Show Answer bridges passed");

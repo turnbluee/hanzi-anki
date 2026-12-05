@@ -5,8 +5,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import struct
 import sys
+import tempfile
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Self
 
@@ -15,6 +19,7 @@ from validators import CardRecord, ValidationError, is_cjk
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT = ROOT / "assets" / "generated"
 HANDWRITING_FONT = ROOT / "assets" / "fonts" / "kaiti.woff2"
+ALLOWED_FONT_SUFFIXES = frozenset({".woff2", ".woff", ".ttf", ".otf"})
 
 
 def _bundled_root() -> Path | None:
@@ -151,45 +156,71 @@ class StrokeDataStore:
         return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _write_bytes_atomic(target: Path, payload: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.stem}-", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def build_font_asset(
     records: list[CardRecord],
     output_dir: Path = DEFAULT_OUTPUT,
     font_path: Path = HANDWRITING_FONT,
 ) -> Path:
     """Проверить покрытие всех слов и ключей, включить шрифт в Anki media."""
-    if not font_path.is_file():
-        raise ValidationError(f"Не найден файл шрифта: {font_path}")
-    from fontTools.ttLib import TTFont
+    if not font_path.is_file() or font_path.stat().st_size == 0:
+        raise ValidationError(f"Не найден или пуст файл шрифта: {font_path}")
+    suffix = font_path.suffix.lower()
+    if suffix not in ALLOWED_FONT_SUFFIXES:
+        raise ValidationError(
+            f"Неподдерживаемое расширение шрифта {font_path.suffix!r} "
+            "(ожидается .woff2, .woff, .ttf или .otf)"
+        )
+    try:
+        from fontTools.ttLib import TTFont, TTLibError
+    except ImportError as exc:
+        raise ValidationError(f"Для работы со шрифтом требуется fontTools: {exc}") from exc
 
-    with TTFont(font_path) as font:
-        supported = font.getBestCmap()
-        chars_to_check = set()
-        for record in records:
-            for char in record.hanzi:
-                if not char.isspace():
-                    chars_to_check.add(char)
-            if record.writing_target and record.writing_target != "-":
-                for char in record.writing_target:
+    try:
+        with TTFont(font_path) as font:
+            supported = font.getBestCmap()
+            if not supported:
+                raise ValidationError(f"В шрифте {font_path} отсутствует таблица Unicode cmap")
+            chars_to_check = set()
+            for record in records:
+                for char in record.hanzi:
                     if not char.isspace():
                         chars_to_check.add(char)
-        missing = sorted({char for char in chars_to_check if ord(char) not in supported})
+                if record.writing_target and record.writing_target != "-":
+                    for char in record.writing_target:
+                        if not char.isspace():
+                            chars_to_check.add(char)
+            missing = sorted({char for char in chars_to_check if ord(char) not in supported})
+    except ValidationError:
+        raise
+    except (ImportError, OSError, TTLibError, struct.error, zlib.error, ValueError, RuntimeError) as exc:
+        raise ValidationError(f"Не удалось прочитать шрифт {font_path}: {exc}") from exc
+
     if missing:
-        hint = (
-            " Обновите шрифт через src/prepare_handwriting_font.py."
-            if font_path.resolve() == HANDWRITING_FONT.resolve()
-            else f" Проверьте файл шрифта {font_path}."
-        )
         raise ValidationError(
-            "В рукописном шрифте отсутствуют символы: " + "".join(missing) + "." + hint
+            f"В рукописном шрифте отсутствуют символы: {''.join(missing)}. "
+            f"Проверьте файл шрифта {font_path}."
         )
     content = font_path.read_bytes()
     digest = hashlib.sha256(content).hexdigest()[:10]
-    suffix = font_path.suffix.lower() or ".woff2"
     output_dir.mkdir(parents=True, exist_ok=True)
-    for stale in output_dir.glob("_handwriting-*"):
-        stale.unlink()
     target = output_dir / f"_handwriting-{digest}{suffix}"
-    target.write_bytes(content)
+    _write_bytes_atomic(target, content)
+    for stale in output_dir.glob("_handwriting-*"):
+        if stale != target:
+            stale.unlink(missing_ok=True)
     return target
 
 
@@ -225,12 +256,13 @@ def write_media(output_dir: Path, stem: str, suffix: str, content: str) -> Path:
     Anki skips imported media whose name already exists in the collection, so
     every byte change must produce a new file name.
     """
-    for stale in output_dir.glob(f"{stem}-*{suffix}"):
-        stale.unlink()
     raw = content.replace("\r\n", "\n").encode("utf-8")
     digest = hashlib.sha256(raw).hexdigest()[:10]
     target = output_dir / f"{stem}-{digest}{suffix}"
-    target.write_bytes(raw)
+    _write_bytes_atomic(target, raw)
+    for stale in output_dir.glob(f"{stem}-*{suffix}"):
+        if stale != target:
+            stale.unlink(missing_ok=True)
     return target
 
 
@@ -282,7 +314,7 @@ def build_assets(
                 continue
             try:
                 data[char] = store.load(char)
-            except (OSError, json.JSONDecodeError, KeyError) as exc:
+            except (OSError, json.JSONDecodeError, KeyError, zipfile.BadZipFile, zlib.error, UnicodeDecodeError) as exc:
                 raise ValidationError(
                     f"Строка {line}: не удалось прочитать data для {char!r}: {exc}"
                 ) from exc
@@ -351,11 +383,13 @@ def main(argv: list[str] | None = None) -> int:
         default=[ROOT / "examples" / "starter" / "cards.tsv"],
     )
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--font", type=Path, default=None, help="Необязательный рукописный шрифт (.woff2/.ttf/.otf)")
     args = parser.parse_args(argv)
     try:
         records = [record for path in args.input for record in read_course_tsv(path)]
         outputs = build_assets(records, args.output_dir, card_script=resolve_card_script())
-        outputs.append(build_font_asset(records, args.output_dir))
+        if args.font is not None:
+            outputs.append(build_font_asset(records, args.output_dir, font_path=args.font))
     except ValidationError as exc:
         print(f"Ошибка: {exc}", file=sys.stderr)
         return 1

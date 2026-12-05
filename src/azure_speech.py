@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -13,7 +15,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape, quoteattr
 
 from audio import ROOT
-from pinyin import canonicalize_erhua
+from pinyin import _NON_ERHUA_BASES, VALID_SYLLABLES, canonicalize_erhua
 
 AZURE_VOICE = "zh-CN-XiaoxiaoNeural"
 AZURE_OUTPUT_FORMAT = "audio-48khz-192kbitrate-mono-mp3"
@@ -58,9 +60,11 @@ def load_config(config_path: Path = CONFIG_PATH) -> AzureSpeechConfig:
             "Запустите python src/configure_azure_speech.py"
         )
     try:
-        data = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        data = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise RuntimeError(f"Не удалось прочитать {config_path}: {exc}") from exc
+    if not isinstance(data, dict):
+        data = {}
     key = str(data.get("key", "")).strip()
     region = str(data.get("region", "")).strip()
     if not key or not region:
@@ -68,9 +72,15 @@ def load_config(config_path: Path = CONFIG_PATH) -> AzureSpeechConfig:
     return AzureSpeechConfig(key=key, region=validate_region(region))
 
 
+_CURLY_APOSTROPHES = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "＇": "'"})
+
+
 def pinyin_to_azure_sapi(pinyin: str) -> str:
     """Convert canonical numeric pinyin to Azure's external SAPI phone set."""
-    normalized = canonicalize_erhua(pinyin.strip().lower().replace("u:", "v").replace("ü", "v"))
+    composed = unicodedata.normalize("NFC", pinyin)
+    normalized = canonicalize_erhua(
+        composed.strip().lower().translate(_CURLY_APOSTROPHES).replace("u:", "v").replace("ü", "v")
+    )
     result: list[str] = []
     position = 0
     for match in PINYIN_SYLLABLE.finditer(normalized):
@@ -80,10 +90,12 @@ def pinyin_to_azure_sapi(pinyin: str) -> str:
             raise ValueError(f"Неподдерживаемый pinyin для Azure Speech: {pinyin!r}")
         syllable, tone = match.groups()
         azure_tone = AZURE_SAPI_NEUTRAL_TONE if tone == PROJECT_NEUTRAL_TONE else tone
-        if syllable != "er" and syllable.endswith("r"):
+        if syllable in VALID_SYLLABLES:
+            result.extend((syllable, azure_tone))
+        elif syllable.endswith("r") and syllable[:-1] in VALID_SYLLABLES and syllable[:-1] not in _NON_ERHUA_BASES:
             result.extend((syllable[:-1], "r", azure_tone))
         else:
-            result.extend((syllable, azure_tone))
+            raise ValueError(f"Неподдерживаемый слог pinyin для Azure Speech: {pinyin!r}")
         position = match.end()
     if not result or position != len(normalized):
         raise ValueError(f"Неподдерживаемый pinyin для Azure Speech: {pinyin!r}")
@@ -123,13 +135,17 @@ def synthesize_ssml(
             with urllib.request.urlopen(request, timeout=120) as response:
                 return response.read()
         except urllib.error.HTTPError as exc:
-            message = exc.read().decode("utf-8", errors="replace").strip()
+            try:
+                with exc:
+                    message = exc.read().decode("utf-8", errors="replace").strip()
+            except (OSError, http.client.HTTPException):
+                message = ""
             last_error = RuntimeError(
                 f"Azure Speech вернул HTTP {exc.code}: {message[:500] or exc.reason}"
             )
             if exc.code not in {408, 429, 500, 502, 503, 504}:
                 break
-        except (OSError, urllib.error.URLError) as exc:
+        except (OSError, urllib.error.URLError, http.client.HTTPException) as exc:
             last_error = exc
         if attempt + 1 < attempts:
             time.sleep(1 + attempt * 2)

@@ -771,4 +771,48 @@ function createRuToZhEnv({ hanzi = "U盘", pinyin = "you1pan2", mobile = false, 
   assert.equal(replayBtn.hidden, true);
 }
 
+// 14. Toggling show-hint preserves already-drawn strokes when writers support showOutline/hideOutline;
+//     back stroke replay uses field-writing-target when Hanzi has missing chars.
+{
+  const env = createRuToZhEnv({ hanzi: "你好", pinyin: "ni3hao3", hanziData: { "你": { strokes: ["a"] }, "好": { strokes: ["b"] } } });
+  const outlined = [];
+  env.writers.forEach(w => {
+    w.showOutline = () => { outlined.push(["show", w.char]); };
+    w.hideOutline = () => { outlined.push(["hide", w.char]); };
+  });
+  const initialCount = env.writers.length;
+  env.writers[0].quizOptions.onCorrectStroke();
+  env.writers[0].quizOptions.onComplete();
+
+  env.nodes["show-hint"].click();
+  // Writers were NOT destroyed and recreated!
+  assert.equal(env.writers.length, initialCount);
+  assert.deepEqual(outlined, [["show", "你"], ["show", "好"]]);
+  // Completed square was not re-animated; incomplete square with 0 strokes was animated.
+  assert.equal(env.writers[0].animated, 0);
+  assert.equal(env.writers[1].animated, 1);
+
+  env.nodes["show-hint"].click();
+  assert.equal(env.writers.length, initialCount);
+  assert.deepEqual(outlined.slice(-2), [["hide", "你"], ["hide", "好"]]);
+
+  // Back side uses field-writing-target even when Hanzi char lacks stroke data.
+  const targetSpan = makeNode("span");
+  targetSpan.textContent = "你";
+  const standardSpan = makeNode("span");
+  standardSpan.textContent = "龘";
+  const replayBtn = makeNode("button");
+  const backHost = makeNode("div");
+  backHost.hidden = true;
+  env.nodes["field-writing-target"] = targetSpan;
+  env.nodes["replay-strokes"] = replayBtn;
+  env.nodes["back-writers"] = backHost;
+  env.nodes["answer-results"] = makeNode("div");
+  env.document.querySelector = sel => (sel === ".answer-side .hanzi-standard" ? standardSpan : null);
+  env.context.window.ChineseCards.initBack("ru-to-zh");
+  assert.equal(replayBtn.hidden, false);
+  replayBtn.click();
+  assert.equal(env.writers.at(-1).char, "你");
+}
+
 console.log("card.js: ru-to-zh handwriting, hint, stroke hint, dark mode, race guards, draft check, back replay, audio F8 passed");

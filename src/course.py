@@ -5,8 +5,10 @@ from __future__ import annotations
 import csv
 import hashlib
 import re
+import struct
 import tomllib
 import uuid
+import zlib
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,7 +49,9 @@ KNOWN_WARNING_CODES = frozenset({
     "ambiguous-hanzi",
     "duplicate-accepted",
     "context-reveals-hanzi",
+    "group-case-collision",
 })
+ALLOWED_FONT_SUFFIXES = frozenset({".woff2", ".woff", ".ttf", ".otf"})
 SAFE_PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 _TOP_LEVEL_KEYS = frozenset({
@@ -193,6 +197,18 @@ def _validate_course_id(course_id: str, config_path: Path) -> None:
         )
 
 
+def _has_invalid_deck_hierarchy(value: str) -> bool:
+    """Проверить имя колоды/группы на пустые уровни, ':::' и пробелы вокруг '::'."""
+    parts = value.split("::")
+    return any(
+        not part.strip()
+        or part != part.strip()
+        or part.startswith(":")
+        or part.endswith(":")
+        for part in parts
+    )
+
+
 def _validate_package_name(package_name: str, config_path: Path, field_label: str = "package_name") -> None:
     if not package_name:
         return
@@ -215,8 +231,8 @@ def load_course_config(path: str | Path) -> CourseConfig:
     if not config_path.is_file():
         raise ValidationError(f"Не найден файл конфигурации курса: {config_path}")
     try:
-        raw = tomllib.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raw = tomllib.loads(config_path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ValidationError(f"Не удалось прочитать {config_path}: {exc}") from exc
 
     _check_keys("корне", raw, _TOP_LEVEL_KEYS, config_path)
@@ -229,9 +245,10 @@ def load_course_config(path: str | Path) -> CourseConfig:
     name = _require_str(raw, "name", config_path)
     version = _require_str(raw, "version", config_path)
     deck_root = _require_str(raw, "deck_root", config_path)
-    if any(not part.strip() for part in deck_root.split("::")):
+    if _has_invalid_deck_hierarchy(deck_root):
         raise ValidationError(
-            f"{config_path}: deck_root {deck_root!r} не должен начинаться/заканчиваться на '::' или содержать пустые уровни"
+            f"{config_path}: deck_root {deck_root!r} не должен начинаться/заканчиваться на ':', "
+            "содержать пустые уровни '::'/':::' или пробелы вокруг '::'"
         )
     source_raw = _require_str(raw, "source", config_path)
 
@@ -404,7 +421,10 @@ def read_course_tsv(
 
     with handle:
         reader = csv.DictReader(handle, delimiter="\t", quoting=csv.QUOTE_NONE)
-        fieldnames = reader.fieldnames
+        try:
+            fieldnames = reader.fieldnames
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ValidationError(f"Не удалось прочитать TSV {source} как UTF-8: {exc}") from exc
         if not fieldnames:
             raise ValidationError(f"{source}, строка 1: пустой заголовок TSV")
         if len(set(fieldnames)) != len(fieldnames):
@@ -422,106 +442,116 @@ def read_course_tsv(
 
         records: list[CardRecord] = []
         seen: dict[str, int] = {}
-        for line, row in enumerate(reader, start=2):
-            if None in row:
-                raise ValidationError(f"{source}, строка {line}: лишние TSV-колонки")
-            if any(row.get(col) is None for col in fieldnames):
-                raise ValidationError(
-                    f"{source}, строка {line}: недостаточно TSV-колонок (ожидается {len(fieldnames)})"
-                )
-            uid = row["uid"].strip()
-            hanzi = row["hanzi"].strip()
-            pinyin = row["pinyin"].strip()
-            russian = row["russian"].strip()
-            kind = (row.get("kind") or "").strip() or "word"
-            raw_writing_target = (row.get("writing_target") or "").strip()
-            pinyin_accepted = (row.get("pinyin_accepted") or "").strip()
-            russian_accepted = (row.get("russian_accepted") or "").strip()
-            context = (row.get("context") or "").strip()
-            notes = (row.get("notes") or "").strip()
-            group = (row.get("group") or "").strip()
-            audio = (row.get("audio") or "").strip()
-
-            errors: list[str] = []
-            if not uid:
-                errors.append("UID пуст")
-            elif uid in seen:
-                errors.append(f"UID {uid!r} дублируется (первая запись: строка {seen[uid]})")
-            if not hanzi:
-                errors.append("Hanzi пуст")
-            if not russian:
-                errors.append("Russian пуст")
-            if kind not in SUPPORTED_KINDS:
-                errors.append(f"недопустимый kind {kind!r} (ожидается 'word' или 'radical')")
-            if group and any(not part.strip() for part in group.split("::")):
-                errors.append(f"group {group!r} содержит пустые уровни '::'")
-
-            pinyin_error = validate_stored_pinyin(pinyin)
-            if pinyin_error:
-                errors.append(pinyin_error)
-
-            if pinyin_accepted:
-                for option in pinyin_accepted.split("|"):
-                    cleaned = option.strip()
-                    if not cleaned:
-                        errors.append("pinyin_accepted содержит пустой вариант")
-                    else:
-                        opt_err = validate_stored_pinyin(cleaned)
-                        if opt_err:
-                            errors.append(f"pinyin_accepted ({cleaned!r}): {opt_err}")
-
-            if russian_accepted and any(not normalize_russian(item) for item in russian_accepted.split("|")):
-                errors.append("russian_accepted содержит пустой вариант")
-
-            resolved_target = ""
-            if raw_writing_target == "-":
-                resolved_target = "-"
-            elif raw_writing_target:
-                compact = "".join(ch for ch in raw_writing_target if not ch.isspace())
-                non_cjk = [ch for ch in compact if not is_cjk(ch)]
-                if not compact or non_cjk:
-                    errors.append(
-                        f"writing_target {raw_writing_target!r} должен содержать только китайские иероглифы или '-'"
+        try:
+            for row in reader:
+                line = reader.line_num
+                if None in row:
+                    raise ValidationError(f"{source}, строка {line}: лишние TSV-колонки")
+                if any(row.get(col) is None for col in fieldnames):
+                    raise ValidationError(
+                        f"{source}, строка {line}: недостаточно TSV-колонок (ожидается {len(fieldnames)})"
                     )
-                else:
-                    resolved_target = compact
-            elif writing_enabled:
-                if "/" in hanzi:
-                    errors.append(
-                        "для hanzi с разделителем '/' нужно явно указать writing_target или '-'"
+                if any("\x1f" in (row.get(col) or "") for col in fieldnames):
+                    raise ValidationError(
+                        f"{source}, строка {line}: недопустимый управляющий символ U+001F (разделитель полей Anki)"
                     )
-                else:
-                    resolved_target = extract_cjk(hanzi)
-                    if not resolved_target:
+                uid = row["uid"].strip()
+                hanzi = row["hanzi"].strip()
+                pinyin = row["pinyin"].strip()
+                russian = row["russian"].strip()
+                kind = (row.get("kind") or "").strip() or "word"
+                raw_writing_target = (row.get("writing_target") or "").strip()
+                pinyin_accepted = (row.get("pinyin_accepted") or "").strip()
+                russian_accepted = (row.get("russian_accepted") or "").strip()
+                context = (row.get("context") or "").strip()
+                notes = (row.get("notes") or "").strip()
+                group = (row.get("group") or "").strip()
+                audio = (row.get("audio") or "").strip()
+
+                errors: list[str] = []
+                if not uid:
+                    errors.append("UID пуст")
+                elif uid in seen:
+                    errors.append(f"UID {uid!r} дублируется (первая запись: строка {seen[uid]})")
+                if not hanzi:
+                    errors.append("Hanzi пуст")
+                if not russian:
+                    errors.append("Russian пуст")
+                if kind not in SUPPORTED_KINDS:
+                    errors.append(f"недопустимый kind {kind!r} (ожидается 'word' или 'radical')")
+                if group and _has_invalid_deck_hierarchy(group):
+                    errors.append(
+                        f"group {group!r} содержит недопустимые уровни '::'/':::' или пробелы вокруг '::'"
+                    )
+
+                pinyin_error = validate_stored_pinyin(pinyin)
+                if pinyin_error:
+                    errors.append(pinyin_error)
+
+                if pinyin_accepted:
+                    for option in pinyin_accepted.split("|"):
+                        cleaned = option.strip()
+                        if not cleaned:
+                            errors.append("pinyin_accepted содержит пустой вариант")
+                        else:
+                            opt_err = validate_stored_pinyin(cleaned)
+                            if opt_err:
+                                errors.append(f"pinyin_accepted ({cleaned!r}): {opt_err}")
+
+                if russian_accepted and any(not normalize_russian(item) for item in russian_accepted.split("|")):
+                    errors.append("russian_accepted содержит пустой вариант")
+
+                resolved_target = ""
+                if raw_writing_target == "-":
+                    resolved_target = "-"
+                elif raw_writing_target:
+                    compact = "".join(ch for ch in raw_writing_target if not ch.isspace())
+                    non_cjk = [ch for ch in compact if not is_cjk(ch)]
+                    if not compact or non_cjk:
                         errors.append(
-                            "в hanzi нет китайских иероглифов для задания письма (или укажите writing_target = '-')"
+                            f"writing_target {raw_writing_target!r} должен содержать только китайские иероглифы или '-'"
                         )
+                    else:
+                        resolved_target = compact
+                elif writing_enabled:
+                    if "/" in hanzi:
+                        errors.append(
+                            "для hanzi с разделителем '/' нужно явно указать writing_target или '-'"
+                        )
+                    else:
+                        resolved_target = extract_cjk(hanzi)
+                        if not resolved_target:
+                            errors.append(
+                                "в hanzi нет китайских иероглифов для задания письма (или укажите writing_target = '-')"
+                            )
 
-            writing_active = writing_enabled and resolved_target != "-"
-            if not writing_active and not translation_enabled:
-                errors.append("для записи не осталось ни одного активного направления")
+                writing_active = writing_enabled and resolved_target != "-"
+                if not writing_active and not translation_enabled:
+                    errors.append("для записи не осталось ни одного активного направления")
 
-            if errors:
-                raise ValidationError(f"{source}, строка {line}: " + "; ".join(errors))
+                if errors:
+                    raise ValidationError(f"{source}, строка {line}: " + "; ".join(errors))
 
-            seen[uid] = line
-            records.append(
-                CardRecord(
-                    uid=uid,
-                    hanzi=hanzi,
-                    pinyin=pinyin,
-                    russian=russian,
-                    russian_accepted=russian_accepted,
-                    notes=notes,
-                    line=line,
-                    kind=kind,
-                    writing_target=resolved_target,
-                    pinyin_accepted=pinyin_accepted,
-                    context=context,
-                    group=group,
-                    audio=audio,
+                seen[uid] = line
+                records.append(
+                    CardRecord(
+                        uid=uid,
+                        hanzi=hanzi,
+                        pinyin=pinyin,
+                        russian=russian,
+                        russian_accepted=russian_accepted,
+                        notes=notes,
+                        line=line,
+                        kind=kind,
+                        writing_target=resolved_target,
+                        pinyin_accepted=pinyin_accepted,
+                        context=context,
+                        group=group,
+                        audio=audio,
+                    )
                 )
-            )
+        except UnicodeDecodeError as exc:
+            raise ValidationError(f"Не удалось прочитать TSV {source} как UTF-8: {exc}") from exc
 
     if not records:
         raise ValidationError(f"{source}: TSV не содержит записей (после строки 1)")
@@ -559,8 +589,10 @@ def check_course(
 
     # 1. Аудио: локальное поле строки имеет приоритет над [audio] manifest.
     local_audio_uids: set[str] = set()
+    local_audio_declared_uids: set[str] = set()
     for record in loaded.records:
         if record.audio:
+            local_audio_declared_uids.add(record.uid)
             audio_path = _resolve_path(config.root, record.audio)
             if not audio_path.is_file() or audio_path.stat().st_size == 0:
                 errors.append(
@@ -607,7 +639,7 @@ def check_course(
                     )
 
     if config.validation.require_audio:
-        words_needing_manifest = [r for r in loaded.word_records if r.uid not in local_audio_uids]
+        words_needing_manifest = [r for r in loaded.word_records if r.uid not in local_audio_declared_uids]
         if words_needing_manifest:
             if manifest_path is None:
                 for record in words_needing_manifest:
@@ -634,44 +666,114 @@ def check_course(
 
     # 2. Шрифт сравнения (если подключён).
     if config.font_path is not None:
-        if not config.font_path.is_file():
+        if not config.font_path.is_file() or config.font_path.stat().st_size == 0:
             errors.append(
                 Diagnostic(
                     code="missing-font",
-                    message=f"не найден файл шрифта: {config.font_path}",
+                    message=f"не найден или пуст файл шрифта: {config.font_path}",
                     source=config.root / "course.toml",
+                )
+            )
+        elif config.font_path.suffix.lower() not in ALLOWED_FONT_SUFFIXES:
+            errors.append(
+                Diagnostic(
+                    code="invalid-font",
+                    message=(
+                        f"неподдерживаемое расширение шрифта {config.font_path.suffix!r} "
+                        "(ожидается .woff2, .woff, .ttf или .otf)"
+                    ),
+                    source=config.font_path,
                 )
             )
         else:
             try:
-                from fontTools.ttLib import TTFont
-
-                with TTFont(config.font_path) as font:
-                    supported = font.getBestCmap()
-                    chars_to_check = set()
-                    for record in loaded.records:
-                        for char in record.hanzi:
-                            if not char.isspace():
-                                chars_to_check.add(char)
-                        if record.writing_target and record.writing_target != "-":
-                            for char in record.writing_target:
-                                if not char.isspace():
-                                    chars_to_check.add(char)
-                    missing_glyphs = sorted({char for char in chars_to_check if ord(char) not in supported})
-                if missing_glyphs:
-                    errors.append(
-                        Diagnostic(
-                            code="missing-font-glyphs",
-                            message="в шрифте отсутствуют символы: " + "".join(missing_glyphs),
-                            source=config.font_path,
-                        )
-                    )
-            except (ImportError, OSError) as exc:
+                from fontTools.ttLib import TTFont, TTLibError
+            except ImportError as exc:
                 errors.append(
                     Diagnostic(
                         code="invalid-font",
                         message=f"не удалось прочитать шрифт {config.font_path}: {exc}",
                         source=config.font_path,
+                    )
+                )
+            else:
+                try:
+                    with TTFont(config.font_path) as font:
+                        supported = font.getBestCmap()
+                        if not supported:
+                            errors.append(
+                                Diagnostic(
+                                    code="invalid-font",
+                                    message=f"в шрифте {config.font_path} отсутствует таблица Unicode cmap",
+                                    source=config.font_path,
+                                )
+                            )
+                        else:
+                            chars_to_check = set()
+                            for record in loaded.records:
+                                for char in record.hanzi:
+                                    if not char.isspace():
+                                        chars_to_check.add(char)
+                                if record.writing_target and record.writing_target != "-":
+                                    for char in record.writing_target:
+                                        if not char.isspace():
+                                            chars_to_check.add(char)
+                            missing_glyphs = sorted(
+                                {char for char in chars_to_check if ord(char) not in supported}
+                            )
+                            if missing_glyphs:
+                                errors.append(
+                                    Diagnostic(
+                                        code="missing-font-glyphs",
+                                        message="в шрифте отсутствуют символы: " + "".join(missing_glyphs),
+                                        source=config.font_path,
+                                    )
+                                )
+                except (ImportError, OSError, TTLibError, struct.error, zlib.error, ValueError, RuntimeError) as exc:
+                    errors.append(
+                        Diagnostic(
+                            code="invalid-font",
+                            message=f"не удалось прочитать шрифт {config.font_path}: {exc}",
+                            source=config.font_path,
+                        )
+                    )
+
+    # 2b. Конфликты групп (регистр Anki) и имён погрупповых пакетов.
+    if config.layout.group_subdecks:
+        seen_groups_cf: dict[str, tuple[str, int, str]] = {}
+        for record in loaded.records:
+            if not record.group:
+                continue
+            cf = record.group.casefold()
+            prev = seen_groups_cf.get(cf)
+            if prev is None:
+                seen_groups_cf[cf] = (record.group, record.line, record.uid)
+            elif prev[0] != record.group:
+                warnings.append(
+                    Diagnostic(
+                        code="group-case-collision",
+                        message=(
+                            f"группы {prev[0]!r} и {record.group!r} различаются только регистром — "
+                            "в Anki это приведёт к конфликту имён подколод"
+                        ),
+                        source=config.source,
+                        line=record.line,
+                        uid=record.uid,
+                    )
+                )
+
+    if config.layout.group_packages:
+        main_stem_cf = config.effective_package_stem.casefold()
+        for group_key, pkg_stem in config.layout.package_names:
+            if pkg_stem.casefold() == main_stem_cf:
+                errors.append(
+                    Diagnostic(
+                        code="package-name-collision",
+                        message=(
+                            f"имя пакета {pkg_stem!r} в [layout.package_names] для группы {group_key!r} "
+                            f"совпадает с основным именем пакета {config.effective_package_stem!r}"
+                        ),
+                        source=config.root / "course.toml",
                     )
                 )
 

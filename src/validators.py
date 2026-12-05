@@ -6,6 +6,7 @@ import argparse
 import csv
 import re
 import sys
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,9 +40,11 @@ class ValidationError(ValueError):
 def is_cjk(char: str) -> bool:
     cp = ord(char)
     return (
-        0x2E80 <= cp <= 0x2FDF
+        cp == 0x3007
+        or 0x2E80 <= cp <= 0x2FDF
         or 0x3400 <= cp <= 0x4DBF
         or 0x4E00 <= cp <= 0x9FFF
+        or 0xF900 <= cp <= 0xFAFF
         or 0x20000 <= cp <= 0x2EBEF
         or 0x30000 <= cp <= 0x323AF
     )
@@ -52,7 +55,8 @@ def extract_cjk(text: str) -> str:
 
 
 def normalize_russian(value: str) -> str:
-    return re.sub(r"\s+", " ", value.strip().lower().replace("ё", "е"))
+    composed = unicodedata.normalize("NFC", value)
+    return re.sub(r"\s+", " ", composed.strip().lower().replace("ё", "е"))
 
 
 def russian_matches(value: str, accepted: str) -> bool:
@@ -69,45 +73,57 @@ def read_cards(path: str | Path) -> list[CardRecord]:
 
     with handle:
         reader = csv.DictReader(handle, delimiter="\t", quoting=csv.QUOTE_NONE)
-        if reader.fieldnames != list(REQUIRED_COLUMNS):
+        try:
+            fieldnames = reader.fieldnames
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ValidationError(f"Не удалось прочитать TSV {path} как UTF-8: {exc}") from exc
+        if fieldnames != list(REQUIRED_COLUMNS):
             raise ValidationError(
                 "Строка 1: ожидаются колонки в точном порядке: " + "\t".join(REQUIRED_COLUMNS)
             )
         records: list[CardRecord] = []
         seen: dict[str, int] = {}
-        for line, row in enumerate(reader, start=2):
-            if None in row:
-                raise ValidationError(f"Строка {line}: лишние TSV-колонки")
-            if any(row.get(column) is None for column in REQUIRED_COLUMNS):
-                raise ValidationError(
-                    f"Строка {line}: недостаточно TSV-колонок (ожидается {len(REQUIRED_COLUMNS)})"
-                )
-            uid = row["uid"].strip()
-            hanzi = row["hanzi"].strip()
-            pinyin = row["pinyin"].strip()
-            russian = row["russian"].strip()
-            accepted = row["russian_accepted"].strip()
-            notes = row["notes"].strip()
-            errors: list[str] = []
-            if not uid:
-                errors.append("UID пуст")
-            elif uid in seen:
-                errors.append(f"UID {uid!r} дублируется (первая запись: строка {seen[uid]})")
-            if not hanzi:
-                errors.append("Hanzi пуст")
-            if not russian:
-                errors.append("Russian пуст")
-            pinyin_error = validate_stored_pinyin(pinyin)
-            if pinyin_error:
-                errors.append(pinyin_error)
-            if not accepted:
-                errors.append("RussianAccepted пуст")
-            elif any(not normalize_russian(item) for item in accepted.split("|")):
-                errors.append("RussianAccepted содержит пустой вариант")
-            if errors:
-                raise ValidationError(f"Строка {line}: " + "; ".join(errors))
-            seen[uid] = line
-            records.append(CardRecord(uid, hanzi, pinyin, russian, accepted, notes, line))
+        try:
+            for row in reader:
+                line = reader.line_num
+                if None in row:
+                    raise ValidationError(f"Строка {line}: лишние TSV-колонки")
+                if any(row.get(column) is None for column in REQUIRED_COLUMNS):
+                    raise ValidationError(
+                        f"Строка {line}: недостаточно TSV-колонок (ожидается {len(REQUIRED_COLUMNS)})"
+                    )
+                if any("\x1f" in (row[column] or "") for column in REQUIRED_COLUMNS):
+                    raise ValidationError(
+                        f"Строка {line}: недопустимый управляющий символ U+001F (разделитель полей Anki)"
+                    )
+                uid = row["uid"].strip()
+                hanzi = row["hanzi"].strip()
+                pinyin = row["pinyin"].strip()
+                russian = row["russian"].strip()
+                accepted = row["russian_accepted"].strip()
+                notes = row["notes"].strip()
+                errors: list[str] = []
+                if not uid:
+                    errors.append("UID пуст")
+                elif uid in seen:
+                    errors.append(f"UID {uid!r} дублируется (первая запись: строка {seen[uid]})")
+                if not hanzi:
+                    errors.append("Hanzi пуст")
+                if not russian:
+                    errors.append("Russian пуст")
+                pinyin_error = validate_stored_pinyin(pinyin)
+                if pinyin_error:
+                    errors.append(pinyin_error)
+                if not accepted:
+                    errors.append("RussianAccepted пуст")
+                elif any(not normalize_russian(item) for item in accepted.split("|")):
+                    errors.append("RussianAccepted содержит пустой вариант")
+                if errors:
+                    raise ValidationError(f"Строка {line}: " + "; ".join(errors))
+                seen[uid] = line
+                records.append(CardRecord(uid, hanzi, pinyin, russian, accepted, notes, line))
+        except UnicodeDecodeError as exc:
+            raise ValidationError(f"Не удалось прочитать TSV {path} как UTF-8: {exc}") from exc
     if not records:
         raise ValidationError("TSV не содержит записей (после строки 1)")
     return records

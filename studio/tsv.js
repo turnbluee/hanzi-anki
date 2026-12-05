@@ -42,12 +42,16 @@ const HEADER_ALIASES = {
   writing: "writing_target",
   пропись: "writing_target",
   "цель письма": "writing_target",
+  "что прописывать": "writing_target",
   pinyin_accepted: "pinyin_accepted",
   "доп. пиньинь": "pinyin_accepted",
   "доп пиньинь": "pinyin_accepted",
+  "доп. pinyin": "pinyin_accepted",
+  "доп pinyin": "pinyin_accepted",
   russian_accepted: "russian_accepted",
   synonyms: "russian_accepted",
   синонимы: "russian_accepted",
+  "синонимы (через |)": "russian_accepted",
   "доп. переводы": "russian_accepted",
   "доп переводы": "russian_accepted",
   context: "context",
@@ -63,13 +67,33 @@ const HEADER_ALIASES = {
   deck: "group",
   группа: "group",
   урок: "group",
+  "урок / группа": "group",
+  "урок/группа": "group",
   тема: "group",
   раздел: "group",
   audio: "audio",
   sound: "audio",
   аудио: "audio",
   озвучка: "audio",
+  "озвучка mp3": "audio",
 };
+
+const KIND_ALIASES = {
+  word: "word",
+  слово: "word",
+  radical: "radical",
+  ключ: "radical",
+};
+
+const CJK_RE = /[\u3007\u2e80-\u2fdf\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|[\u{20000}-\u{2ebef}]|[\u{30000}-\u{323af}]/u;
+
+function normalizeHeaderName(col) {
+  return String(col || "")
+    .trim()
+    .replace(/\s*\*\s*$/, "")
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
 
 export function emptyRow(uid = "") {
   return {
@@ -107,9 +131,26 @@ export function slugifyUid(pinyin, fallbackIndex, usedUids) {
 function detectDelimiter(text) {
   const firstLine = text.split(/\r?\n/).find((line) => line.trim().length > 0) || "";
   if (firstLine.includes("\t")) return "\t";
-  const semicolons = (firstLine.match(/;/g) || []).length;
-  const commas = (firstLine.match(/,/g) || []).length;
+  // Считаем разделители вне кавычек, чтобы запятые внутри "чай, напиток" не ломали CSV с ';'.
+  const unquoted = firstLine.replace(/"(?:[^"]|"")*"/g, "");
+  const semicolons = (unquoted.match(/;/g) || []).length;
+  const commas = (unquoted.match(/,/g) || []).length;
   return semicolons > commas ? ";" : ",";
+}
+
+function isQuotedTsvCell(text, startIdx) {
+  // В Excel/Google Sheets многострочные ячейки в TSV обрамляются кавычками по RFC 4180.
+  for (let j = startIdx + 1; j < text.length; j += 1) {
+    if (text[j] === '"') {
+      if (text[j + 1] === '"') {
+        j += 1;
+        continue;
+      }
+      const next = text[j + 1];
+      return next === undefined || next === "\t" || next === "\r" || next === "\n";
+    }
+  }
+  return false;
 }
 
 function parseDelimited(text, delimiter) {
@@ -133,7 +174,12 @@ function parseDelimited(text, delimiter) {
       }
       continue;
     }
-    if (ch === '"' && cell.length === 0 && delimiter !== "\t") {
+    if (
+      ch === '"' &&
+      ((delimiter !== "\t" && cell.trim().length === 0) ||
+        (delimiter === "\t" && cell.length === 0 && isQuotedTsvCell(text, i)))
+    ) {
+      cell = "";
       inQuotes = true;
     } else if (ch === delimiter) {
       row.push(cell.trim());
@@ -163,13 +209,17 @@ function parseDelimited(text, delimiter) {
  * Поддерживает таблицы с заголовками (RU/EN) и без заголовков (3 или 4+ колонок).
  */
 export function parseTableText(rawText, existingUids = []) {
-  const text = String(rawText || "").replace(/^\uFEFF/, "").trim();
-  if (!text) return [];
+  // Не срезаем ведущие табы \t (пустая первая колонка UID), убираем только пустые крайние переводы строк.
+  const text = String(rawText || "")
+    .replace(/^\uFEFF/, "")
+    .replace(/^(?:\r?\n)+/, "")
+    .replace(/(?:\r?\n)+$/, "");
+  if (!text.trim()) return [];
   const delimiter = detectDelimiter(text);
   const grid = parseDelimited(text, delimiter);
   if (!grid.length) return [];
 
-  const firstNormalized = grid[0].map((col) => HEADER_ALIASES[col.toLowerCase()] || null);
+  const firstNormalized = grid[0].map((col) => HEADER_ALIASES[normalizeHeaderName(col)] || null);
   const knownCount = firstNormalized.filter(Boolean).length;
   const hasHeader = knownCount >= 2;
 
@@ -179,10 +229,12 @@ export function parseTableText(rawText, existingUids = []) {
     colMap = firstNormalized;
     dataRows = grid.slice(1);
   } else {
-    // Без заголовков: если 3 колонки — hanzi, pinyin, russian; если 4+ — uid, hanzi, pinyin, russian, group, notes
     const width = grid[0].length;
     if (width === 3) {
       colMap = ["hanzi", "pinyin", "russian"];
+    } else if (width >= 4 && CJK_RE.test(grid[0][0] || "") && !CJK_RE.test(grid[0][1] || "")) {
+      // Если первая колонка — иероглифы, а вторая — латиница/пиньинь, считаем таблицу без UID.
+      colMap = ["hanzi", "pinyin", "russian", "group", "notes"];
     } else {
       colMap = ["uid", "hanzi", "pinyin", "russian", "group", "notes"];
     }
@@ -196,10 +248,14 @@ export function parseTableText(rawText, existingUids = []) {
     const row = emptyRow("");
     for (let c = 0; c < raw.length && c < colMap.length; c += 1) {
       const target = colMap[c];
-      if (target) row[target] = raw[c].trim();
+      if (target) {
+        const val = raw[c].trim();
+        if (val || !row[target]) row[target] = val;
+      }
     }
     if (!row.hanzi && !row.pinyin && !row.russian) continue;
-    if (!row.kind) row.kind = "word";
+    const normKind = KIND_ALIASES[String(row.kind || "").trim().toLowerCase()];
+    row.kind = normKind || (row.kind ? row.kind.trim() : "word");
     if (!row.uid) {
       row.uid = slugifyUid(row.pinyin, result.length + 1, usedUids);
     } else {

@@ -9,12 +9,15 @@ from __future__ import annotations
 import csv
 import io
 import json
+import posixpath
 import re
+import struct
 import tempfile
 import tomllib
 import uuid
 import zipfile
-from pathlib import Path
+import zlib
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from hanzi_anki.cli import _ensure_engine_path
@@ -41,21 +44,47 @@ STUDIO_COLUMNS: tuple[str, ...] = (
 
 _MAX_ZIP_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
 _LINE_RE = re.compile(r"строка\s+(\d+)", re.IGNORECASE)
+_ALLOWED_FONT_SUFFIXES = (".woff2", ".woff", ".ttf", ".otf")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
 def _toml_str(value: str) -> str:
-    return json.dumps(str(value), ensure_ascii=False)
+    return json.dumps(str(value), ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
-def _safe_filename(name: str, fallback: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(name).name).strip("._")
-    return cleaned or fallback
+def _safe_filename(
+    name: str,
+    fallback: str,
+    *,
+    allowed_suffixes: tuple[str, ...] | None = None,
+) -> str:
+    normalized = str(name or "").replace("\\", "/")
+    base = PurePosixPath(normalized).name
+    raw_suffix = PurePosixPath(base).suffix.lower()
+    raw_stem = base[: -len(raw_suffix)] if raw_suffix else base
+    clean_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_stem).strip("._")
+    fb_suffix = PurePosixPath(fallback).suffix.lower()
+    fb_stem = fallback[: -len(fb_suffix)] if fb_suffix else fallback
+    if allowed_suffixes is not None:
+        suffix = raw_suffix if raw_suffix in allowed_suffixes else fb_suffix
+    else:
+        clean_suf = re.sub(r"[^a-z0-9.]+", "", raw_suffix)
+        suffix = clean_suf if clean_suf.startswith(".") and len(clean_suf) > 1 else fb_suffix
+    stem = clean_stem or fb_stem or "file"
+    return f"{stem}{suffix}"
 
 
 def _sanitize_tsv_cell(value: object) -> str:
     if value is None:
         return ""
-    return str(value).replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()
+    return (
+        str(value)
+        .replace("\t", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("\x1f", "")
+        .strip()
+    )
 
 
 def _serialize_course_toml(project: dict[str, Any], *, font_relpath: str | None = None) -> str:
@@ -63,14 +92,16 @@ def _serialize_course_toml(project: dict[str, Any], *, font_relpath: str | None 
     name = str(project.get("name") or "Мой китайский").strip()
     version = str(project.get("version") or "1.0.0").strip()
     deck_root = str(project.get("deck_root") or f"{name} [{course_id[:8]}]").strip()
-    directions = project.get("directions")
-    if not isinstance(directions, list) or not directions:
+    if "directions" in project and isinstance(project.get("directions"), list):
+        directions = list(project["directions"])
+    else:
         directions = ["writing", "translation"]
     directions_toml = ", ".join(_toml_str(str(item)) for item in directions)
 
     layout = project.get("layout") if isinstance(project.get("layout"), dict) else {}
     group_subdecks = bool(layout.get("group_subdecks", True))
     group_packages = bool(layout.get("group_packages", False))
+    raw_pkg_names = layout.get("package_names") if isinstance(layout.get("package_names"), dict) else {}
 
     validation = project.get("validation") if isinstance(project.get("validation"), dict) else {}
     require_audio = bool(validation.get("require_audio", False))
@@ -96,6 +127,16 @@ def _serialize_course_toml(project: dict[str, Any], *, font_relpath: str | None 
             "[layout]",
             f"group_subdecks = {'true' if group_subdecks else 'false'}",
             f"group_packages = {'true' if group_packages else 'false'}",
+        ]
+    )
+    if raw_pkg_names:
+        lines.extend(["", "[layout.package_names]"])
+        for grp, pkg_stem in raw_pkg_names.items():
+            if isinstance(grp, str) and grp.strip() and isinstance(pkg_stem, str) and pkg_stem.strip():
+                lines.append(f"{_toml_str(grp.strip())} = {_toml_str(pkg_stem.strip())}")
+
+    lines.extend(
+        [
             "",
             "[validation]",
             f"error_codes = [{error_codes_toml}]",
@@ -112,17 +153,36 @@ def _serialize_course_toml(project: dict[str, Any], *, font_relpath: str | None 
             ]
         )
 
+    audio_manifest = str(project.get("audio_manifest") or "").strip()
+    if audio_manifest:
+        lines.extend(
+            [
+                "",
+                "[audio]",
+                f"manifest = {_toml_str(audio_manifest)}",
+            ]
+        )
+
     return "\n".join(lines) + "\n"
 
 
 def _serialize_cards_tsv(rows: list[dict[str, Any]], audio_map: dict[str, str]) -> str:
     lines = ["\t".join(STUDIO_COLUMNS)]
-    for row in rows:
+    for idx, row in enumerate(rows, start=2):
+        if not isinstance(row, dict):
+            raise ValidationError(f"Строка {idx}: некорректный формат записи карточки")
         values: list[str] = []
         for col in STUDIO_COLUMNS:
             if col == "audio":
                 raw_audio = _sanitize_tsv_cell(row.get("audio", ""))
-                values.append(audio_map.get(raw_audio, raw_audio))
+                if not raw_audio:
+                    values.append("")
+                elif raw_audio in audio_map:
+                    values.append(audio_map[raw_audio])
+                else:
+                    raise ValidationError(
+                        f"Строка {idx}: аудиофайл {raw_audio!r} не прикреплён к проекту"
+                    )
             else:
                 values.append(_sanitize_tsv_cell(row.get(col, "")))
         lines.append("\t".join(values))
@@ -137,6 +197,8 @@ def _subset_font_for_course(
     """Подрезать шрифт строго под символы курса в лёгкий WOFF2 (если установлен fontTools)."""
     chars: set[str] = {chr(code) for code in range(32, 127)}
     for row in rows:
+        if not isinstance(row, dict):
+            continue
         for field in ("hanzi", "writing_target"):
             val = str(row.get(field) or "")
             if field == "writing_target" and val.strip() == "-":
@@ -144,8 +206,11 @@ def _subset_font_for_course(
             chars.update(ch for ch in val if not ch.isspace())
     try:
         from fontTools import subset as ft_subset
-        from fontTools.ttLib import TTFont
+        from fontTools.ttLib import TTFont, TTLibError
+    except ImportError:
+        return font_name, font_bytes
 
+    try:
         with TTFont(io.BytesIO(font_bytes), recalcTimestamp=False) as font:
             options = ft_subset.Options()
             options.name_IDs = ["*"]
@@ -154,23 +219,20 @@ def _subset_font_for_course(
             subsetter = ft_subset.Subsetter(options=options)
             subsetter.populate(text="".join(sorted(chars)))
             subsetter.subset(font)
+            stem = Path(_safe_filename(font_name, "handwriting.woff2", allowed_suffixes=_ALLOWED_FONT_SUFFIXES)).stem
             out = io.BytesIO()
             try:
                 font.flavor = "woff2"
                 font.save(out)
-                stem = Path(font_name).stem or "handwriting"
                 return f"{stem}.woff2", out.getvalue()
-            except Exception:
-                # Если brotli недоступен — сохраняем подрезанный TTF/OTF.
+            except (ImportError, OSError, TTLibError, ValueError, RuntimeError):
+                # Если brotli недоступен — сохраняем подрезанный TTF/OTF с корректным расширением.
                 font.flavor = None
                 out = io.BytesIO()
                 font.save(out)
-                suffix = Path(font_name).suffix.lower()
-                if suffix not in (".ttf", ".otf"):
-                    suffix = ".ttf"
-                stem = Path(font_name).stem or "handwriting"
+                suffix = ".otf" if font.sfntVersion == "OTTO" else ".ttf"
                 return f"{stem}{suffix}", out.getvalue()
-    except Exception:
+    except (ImportError, OSError, TTLibError, struct.error, zlib.error, ValueError, RuntimeError):
         return font_name, font_bytes
 
 
@@ -187,20 +249,18 @@ def _materialize_project(
     if audio_files:
         audio_dir = course_dir / "audio"
         audio_dir.mkdir(parents=True, exist_ok=True)
-        used_names: set[str] = set()
+        used_names_cf: set[str] = set()
         for key, payload in audio_files.items():
             if not payload:
                 continue
-            safe = _safe_filename(key, "clip.mp3")
-            if not safe.lower().endswith(".mp3"):
-                safe += ".mp3"
+            safe = _safe_filename(key, "clip.mp3", allowed_suffixes=(".mp3",))
             base = safe
             counter = 2
-            while safe in used_names:
+            while safe.casefold() in used_names_cf:
                 stem = Path(base).stem
                 safe = f"{stem}_{counter}.mp3"
                 counter += 1
-            used_names.add(safe)
+            used_names_cf.add(safe.casefold())
             rel = f"audio/{safe}"
             (audio_dir / safe).write_bytes(bytes(payload))
             audio_map[key] = rel
@@ -211,16 +271,17 @@ def _materialize_project(
         raise ValidationError("Поле 'rows' должно быть списком карточек")
 
     font_relpath: str | None = None
-    if font_file is not None and font_file[1]:
-        fname, fbytes = font_file
+    if font_file is not None:
+        fname, raw_fbytes = font_file
+        fbytes = bytes(raw_fbytes) if raw_fbytes is not None else b""
+        if not fbytes:
+            raise ValidationError(f"Файл шрифта {fname!r} пуст")
         if subset_font:
-            fname, fbytes = _subset_font_for_course(bytes(fbytes), fname, rows)
+            fname, fbytes = _subset_font_for_course(fbytes, fname, rows)
         fonts_dir = course_dir / "fonts"
         fonts_dir.mkdir(parents=True, exist_ok=True)
-        safe_font = _safe_filename(fname, "handwriting.woff2")
-        if Path(safe_font).suffix.lower() not in (".woff2", ".woff", ".ttf", ".otf"):
-            safe_font += ".woff2"
-        (fonts_dir / safe_font).write_bytes(bytes(fbytes))
+        safe_font = _safe_filename(fname, "handwriting.woff2", allowed_suffixes=_ALLOWED_FONT_SUFFIXES)
+        (fonts_dir / safe_font).write_bytes(fbytes)
         font_relpath = f"fonts/{safe_font}"
 
     (course_dir / "course.toml").write_text(
@@ -254,6 +315,13 @@ def _exception_to_error(exc: Exception) -> dict[str, Any]:
     }
 
 
+def _parse_project_json(project_json: str) -> dict[str, Any]:
+    project = json.loads(project_json)
+    if not isinstance(project, dict):
+        raise ValidationError("JSON проекта должен быть объектом")
+    return project
+
+
 def check_project(
     project_json: str,
     audio_files: dict[str, bytes] | None = None,
@@ -261,7 +329,7 @@ def check_project(
 ) -> str:
     """Проверить проект курса и вернуть JSON-отчёт (ошибки + предупреждения)."""
     try:
-        project = json.loads(project_json)
+        project = _parse_project_json(project_json)
         strict = bool(project.get("strict", False))
         with tempfile.TemporaryDirectory() as tmp:
             course_dir = _materialize_project(
@@ -282,7 +350,7 @@ def check_project(
                 "warnings": [_diag_to_dict(d) for d in result.warnings],
             }
             return json.dumps(payload, ensure_ascii=False)
-    except (ValidationError, ValueError, OSError, json.JSONDecodeError) as exc:
+    except (ValidationError, ValueError, OSError, json.JSONDecodeError, RuntimeError) as exc:
         payload = {
             "ok": False,
             "summary": {"records": 0, "errors": 1, "warnings": 0},
@@ -298,11 +366,13 @@ def build_project(
     font_file: tuple[str, bytes] | None = None,
 ) -> tuple[str, bytes]:
     """Собрать проект курса в .apkg (или .zip при group_packages = true)."""
-    project = json.loads(project_json)
+    project = _parse_project_json(project_json)
     strict = bool(project.get("strict", False))
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
-        slug = _safe_filename(str(project.get("package_name") or project.get("name") or "course"), "course")
+        slug = Path(
+            _safe_filename(str(project.get("package_name") or project.get("name") or "course"), "course.apkg")
+        ).stem
         course_dir = _materialize_project(
             tmp_path / slug,
             project,
@@ -337,8 +407,10 @@ def export_project_zip(
     font_file: tuple[str, bytes] | None = None,
 ) -> tuple[str, bytes]:
     """Сохранить проект (course.toml, cards.tsv, audio/, fonts/) в CLI-совместимый ZIP."""
-    project = json.loads(project_json)
-    slug = _safe_filename(str(project.get("package_name") or project.get("name") or "course"), "course")
+    project = _parse_project_json(project_json)
+    slug = Path(
+        _safe_filename(str(project.get("package_name") or project.get("name") or "course"), "course.zip")
+    ).stem
     with tempfile.TemporaryDirectory() as tmp:
         course_dir = _materialize_project(
             Path(tmp) / slug,
@@ -356,45 +428,85 @@ def export_project_zip(
         return json.dumps(meta, ensure_ascii=False), data
 
 
+def _normalize_zip_relpath(prefix: str, raw_rel: str) -> str:
+    cleaned = str(raw_rel or "").replace("\\", "/").strip()
+    if not cleaned:
+        return ""
+    joined = f"{prefix}{cleaned}" if prefix else cleaned
+    normed = posixpath.normpath(joined)
+    return "" if normed == "." else normed
+
+
 def import_project_zip(
     zip_bytes: bytes,
 ) -> tuple[str, dict[str, bytes], tuple[str, bytes] | None]:
     """Загрузить CLI-совместимый ZIP-проект обратно в состояние студии."""
     buf = io.BytesIO(bytes(zip_bytes))
-    with zipfile.ZipFile(buf, "r") as zf:
-        infos = zf.infolist()
-        total = sum(info.file_size for info in infos)
-        if total > _MAX_ZIP_UNCOMPRESSED_BYTES:
-            raise ValidationError("Архив проекта превышает лимит 64 МБ в распакованном виде")
+    try:
+        zf_ctx = zipfile.ZipFile(buf, "r")
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise ValidationError(f"Не удалось открыть ZIP-архив проекта: {exc}") from exc
 
-        entries: dict[str, bytes] = {}
-        for info in infos:
+    entries: dict[str, bytes] = {}
+    total_read = 0
+    with zf_ctx as zf:
+        for info in zf.infolist():
             if info.is_dir():
                 continue
-            rel = Path(info.filename)
-            if rel.is_absolute() or ".." in rel.parts:
+            raw_name = info.filename.replace("\\", "/")
+            if raw_name.startswith("/") or _WINDOWS_DRIVE_RE.match(raw_name):
                 raise ValidationError(f"Небезопасный путь в архиве: {info.filename}")
-            entries[rel.as_posix()] = zf.read(info)
+            rel = PurePosixPath(raw_name)
+            if ".." in rel.parts:
+                raise ValidationError(f"Небезопасный путь в архиве: {info.filename}")
+            if rel.parts and rel.parts[0] == "__MACOSX":
+                continue
+            chunks: list[bytes] = []
+            with zf.open(info, "r") as handle:
+                while True:
+                    chunk = handle.read(65536)
+                    if not chunk:
+                        break
+                    total_read += len(chunk)
+                    if total_read > _MAX_ZIP_UNCOMPRESSED_BYTES:
+                        raise ValidationError("Архив проекта превышает лимит 64 МБ в распакованном виде")
+                    chunks.append(chunk)
+            entries[rel.as_posix()] = b"".join(chunks)
 
-    toml_key = next((k for k in entries if k == "course.toml" or k.endswith("/course.toml")), None)
-    if toml_key is None:
+    toml_candidates = sorted(
+        (k for k in entries if k == "course.toml" or k.endswith("/course.toml")),
+        key=lambda k: (k.count("/"), k),
+    )
+    if not toml_candidates:
         raise ValidationError("В архиве не найден файл course.toml")
+    toml_key = toml_candidates[0]
     prefix = toml_key[: -len("course.toml")]
 
-    raw_toml = tomllib.loads(entries[toml_key].decode("utf-8-sig"))
+    try:
+        raw_toml = tomllib.loads(entries[toml_key].decode("utf-8-sig"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ValidationError(f"Не удалось прочитать course.toml в архиве: {exc}") from exc
+
     source_name = str(raw_toml.get("source") or "cards.tsv")
-    tsv_key = prefix + source_name
+    tsv_key = _normalize_zip_relpath(prefix, source_name)
     if tsv_key not in entries:
         raise ValidationError(f"В архиве не найден словарь {source_name!r}")
 
+    try:
+        tsv_text = entries[tsv_key].decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValidationError(f"Словарь {source_name!r} в архиве должен быть в кодировке UTF-8: {exc}") from exc
+
     reader = csv.DictReader(
-        io.StringIO(entries[tsv_key].decode("utf-8-sig")),
+        io.StringIO(tsv_text),
         delimiter="\t",
         quoting=csv.QUOTE_NONE,
     )
     rows: list[dict[str, str]] = []
     for raw_row in reader:
         row = {col: (raw_row.get(col) or "").strip() for col in STUDIO_COLUMNS}
+        if not any(row.values()):
+            continue
         if not row["kind"]:
             row["kind"] = "word"
         rows.append(row)
@@ -403,35 +515,50 @@ def import_project_zip(
     for row in rows:
         rel_audio = row.get("audio", "")
         if rel_audio:
-            full_key = prefix + rel_audio.lstrip("./")
-            if full_key in entries:
+            full_key = _normalize_zip_relpath(prefix, rel_audio)
+            if entries.get(full_key):
                 audio_files[rel_audio] = entries[full_key]
 
     font_file: tuple[str, bytes] | None = None
     font_cfg = raw_toml.get("font")
     if isinstance(font_cfg, dict) and font_cfg.get("path"):
-        rel_font = str(font_cfg["path"]).lstrip("./")
-        full_font_key = prefix + rel_font
-        if full_font_key in entries:
-            font_file = (Path(rel_font).name, entries[full_font_key])
+        rel_font = str(font_cfg["path"]).strip()
+        full_font_key = _normalize_zip_relpath(prefix, rel_font)
+        if entries.get(full_font_key):
+            font_file = (PurePosixPath(rel_font.replace("\\", "/")).name, entries[full_font_key])
 
     layout_raw = raw_toml.get("layout") if isinstance(raw_toml.get("layout"), dict) else {}
+    pkg_names_raw = layout_raw.get("package_names") if isinstance(layout_raw.get("package_names"), dict) else {}
+    pkg_names = {
+        str(k).strip(): str(v).strip()
+        for k, v in pkg_names_raw.items()
+        if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+    }
     validation_raw = raw_toml.get("validation") if isinstance(raw_toml.get("validation"), dict) else {}
+    raw_dirs = raw_toml.get("directions")
+    directions = list(raw_dirs) if isinstance(raw_dirs, list) else ["writing", "translation"]
+    raw_err_codes = validation_raw.get("error_codes")
+    error_codes = list(raw_err_codes) if isinstance(raw_err_codes, list) else []
+    audio_cfg = raw_toml.get("audio") if isinstance(raw_toml.get("audio"), dict) else {}
+    audio_manifest = str(audio_cfg.get("manifest") or "").strip()
+
     project = {
         "course_id": str(raw_toml.get("course_id") or uuid.uuid4()),
         "name": str(raw_toml.get("name") or "Мой китайский"),
         "version": str(raw_toml.get("version") or "1.0.0"),
         "deck_root": str(raw_toml.get("deck_root") or ""),
         "package_name": str(raw_toml.get("package_name") or ""),
-        "directions": list(raw_toml.get("directions") or ["writing", "translation"]),
+        "directions": directions,
         "layout": {
             "group_subdecks": bool(layout_raw.get("group_subdecks", True)),
             "group_packages": bool(layout_raw.get("group_packages", False)),
+            "package_names": pkg_names,
         },
         "validation": {
             "require_audio": bool(validation_raw.get("require_audio", False)),
-            "error_codes": list(validation_raw.get("error_codes") or []),
+            "error_codes": error_codes,
         },
+        "audio_manifest": audio_manifest,
         "strict": False,
         "rows": rows,
         "font_name": font_file[0] if font_file else None,

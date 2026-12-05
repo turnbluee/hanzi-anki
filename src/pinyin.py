@@ -126,6 +126,10 @@ def validate_stored_pinyin(value: str) -> str | None:
     return None
 
 
+def _syllables_without_tones(canonical_clean: str) -> list[str]:
+    return [syl for syl, _tone, _erhua in _SYLLABLE_TOKEN.findall(canonical_clean)]
+
+
 def pinyin_matches(user_value: str, expected: str) -> tuple[bool, str | None]:
     """Compare user input and return a specific format error when useful."""
     if contains_tone_marks(user_value):
@@ -139,6 +143,6 @@ def pinyin_matches(user_value: str, expected: str) -> tuple[bool, str | None]:
     expected_clean = canonicalize_erhua(normalize_pinyin(expected)).replace("'", "")
     if actual_clean == expected_clean:
         return True, None
-    if re.sub(r"[0-4]", "", actual_clean) == re.sub(r"[0-4]", "", expected_clean):
+    if _syllables_without_tones(actual_clean) == _syllables_without_tones(expected_clean):
         return False, "Слоги верны, проверьте тоны."
     return False, None

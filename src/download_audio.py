@@ -28,9 +28,14 @@ SOURCE_PAGE = "https://learn.microsoft.com/azure/ai-services/speech-service/text
 
 
 def safe_uid(uid: str) -> str:
-    value = re.sub(r"[^a-zA-Z0-9_-]", "-", uid)
+    value = re.sub(r"[^a-zA-Z0-9_-]", "-", uid).strip("-")
     if not value:
-        raise ValidationError(f"UID {uid!r} нельзя использовать в имени аудиофайла")
+        if not uid.strip():
+            raise ValidationError(f"UID {uid!r} нельзя использовать в имени аудиофайла")
+        return hashlib.sha256(uid.encode("utf-8")).hexdigest()[:12]
+    if len(value) > 64:
+        suffix = hashlib.sha256(uid.encode("utf-8")).hexdigest()[:8]
+        return f"{value[:55]}-{suffix}"
     return value
 
 
@@ -233,17 +238,17 @@ def generate_audio(
     existing_manifest: dict[str, object] = {}
     existing: dict[str, dict[str, object]] = {}
     if manifest_path.is_file():
-        existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        loaded = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(loaded, dict):
+            raise ValidationError(f"Аудиоманифест {manifest_path} должен быть JSON-объектом")
+        existing_manifest = loaded
         raw_entries = existing_manifest.get("entries", {})
-        if isinstance(raw_entries, dict):
-            existing = dict(raw_entries)
+        if not isinstance(raw_entries, dict):
+            raise ValidationError(f"Поле entries в аудиоманифесте {manifest_path} должно быть объектом")
+        existing = dict(raw_entries)
 
     entries: dict[str, dict[str, object]] = {}
     persisted_entries: dict[str, dict[str, object]] = dict(existing)
-    used_azure = any(
-        isinstance(item, dict) and item.get("provider") == "azure-speech"
-        for item in existing.values()
-    )
     for number, record in enumerate(records, start=1):
         previous = existing.get(record.uid)
         if reusable_entry(
@@ -259,7 +264,6 @@ def generate_audio(
 
         if config is None:
             config = load_config()
-        used_azure = True
         print(
             f"Azure Speech: {number}/{len(records)} — "
             f"{record.hanzi} ({record.pinyin})"
@@ -294,6 +298,10 @@ def generate_audio(
         )
         time.sleep(0.05)
 
+    used_azure = any(
+        isinstance(item, dict) and item.get("provider") == "azure-speech"
+        for item in entries.values()
+    )
     manifest = _build_manifest(existing_manifest, entries, used_azure=used_azure)
     _write_manifest_atomic(manifest_path, manifest)
     return manifest
@@ -304,8 +312,12 @@ def prune_orphan_audio(output_dir: Path = AUDIO_DIR, *, dry_run: bool = False) -
     manifest_path = output_dir / "manifest.json"
     if not manifest_path.is_file():
         raise ValidationError(f"Аудиоманифест не найден: {manifest_path}")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(manifest, dict):
+        raise ValidationError(f"Аудиоманифест {manifest_path} должен быть JSON-объектом")
     raw_entries = manifest.get("entries", {})
+    if not isinstance(raw_entries, dict):
+        raise ValidationError(f"Поле entries в аудиоманифесте {manifest_path} должно быть объектом")
     referenced = {
         item.get("filename")
         for item in raw_entries.values()

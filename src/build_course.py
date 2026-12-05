@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import re
+import sqlite3
 import sys
 import uuid
+import zipfile
 from collections import OrderedDict
 from pathlib import Path
 
@@ -214,13 +216,30 @@ def build_course(
 
     if config.layout.group_packages:
         package_groups = _group_records_for_packages(records)
+        # Заранее резервируем все явно заданные имена пакетов, чтобы автогенерируемые
+        # имена ранних групп (например stem-group-01.apkg) не перехватывали их.
+        reserved_explicit: set[str] = set()
+        for group, _ in package_groups:
+            if group in explicit_names:
+                exp_file = f"{explicit_names[group]}.apkg"
+                exp_cf = exp_file.casefold()
+                if exp_cf in used_names or exp_cf in reserved_explicit:
+                    raise ValidationError(
+                        f"Имя погруппового пакета {exp_file!r} конфликтует с другим пакетом этого выпуска"
+                    )
+                reserved_explicit.add(exp_cf)
+        used_names.update(reserved_explicit)
+
         for index, (group, group_records) in enumerate(package_groups, start=1):
             deck_group = group if config.layout.group_subdecks else ""
             writing_id = course_deck_id(config, "writing", deck_group)
             translation_id = course_deck_id(config, "translation", deck_group)
             writing_name, translation_name = _deck_names(config, deck_group)
             pkg_translation = {writing_id: (translation_id, translation_name)}
-            filename = _unique_group_filename(stem, group, index, used_names, explicit_names)
+            if group in explicit_names:
+                filename = f"{explicit_names[group]}.apkg"
+            else:
+                filename = _unique_group_filename(stem, group, index, used_names, {})
             outputs.append(
                 build_package(
                     [(group_records, writing_id, writing_name)],
@@ -256,14 +275,28 @@ _INIT_TSV_TEMPLATE = (
 
 
 def _toml_quote(value: str) -> str:
-    escaped = (
-        value.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\r", "\\r")
-        .replace("\n", "\\n")
-        .replace("\t", "\\t")
-    )
-    return f'"{escaped}"'
+    out: list[str] = []
+    for ch in value:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ch == "\r":
+            out.append("\\r")
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
 
 
 def init_course(
@@ -287,9 +320,13 @@ def init_course(
     if not resolved_name:
         fallback = course_dir.resolve().name.replace("_", " ").replace("-", " ").strip()
         resolved_name = fallback if fallback and fallback not in (".", "..") else "Мой китайский"
-    if any(not part.strip() for part in resolved_name.split("::")):
+    if any(
+        not part.strip() or part != part.strip() or part.startswith(":") or part.endswith(":")
+        for part in resolved_name.split("::")
+    ):
         raise ValidationError(
-            f"Недопустимое название курса {resolved_name!r}: нельзя начинать/заканчивать на '::' или использовать пустые уровни."
+            f"Недопустимое название курса {resolved_name!r}: нельзя начинать/заканчивать на ':', "
+            "использовать пустые уровни '::'/':::' или пробелы вокруг '::'."
         )
     deck_root = f"{resolved_name} [{short_id}]"
 
@@ -399,7 +436,16 @@ def main(argv: list[str] | None = None, *, prog: str | None = None, version: str
             return 0
 
         outputs = build_course(args.course, args.output_dir, strict=args.strict)
-    except (ValidationError, ValueError, OSError, RuntimeError) as exc:
+    except (
+        ValidationError,
+        ValueError,
+        OSError,
+        RuntimeError,
+        UnicodeDecodeError,
+        zipfile.BadZipFile,
+        sqlite3.DatabaseError,
+        KeyError,
+    ) as exc:
         print(f"Ошибка: {exc}", file=sys.stderr)
         return 1
 

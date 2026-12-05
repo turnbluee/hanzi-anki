@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import html
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -26,24 +27,56 @@ from validators import ValidationError
 
 AUDIO_SRC_RE = re.compile(r'<audio[^>]+src="([^"]+)"')
 DEFAULT_PACKAGE = ROOT / "dist" / "course.apkg"
+_MAX_ENTRY_BYTES = 128 * 1024 * 1024
 
 
-def _infer_metadata(filename: str) -> dict[str, str]:
+def _read_zip_bounded(zf: zipfile.ZipFile, name: str, max_bytes: int = _MAX_ENTRY_BYTES) -> bytes:
+    try:
+        info = zf.getinfo(name)
+    except KeyError as exc:
+        raise ValidationError(f"В пакете отсутствует ожидаемый файл {name!r}") from exc
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info, "r") as handle:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValidationError(f"Файл {name!r} в пакете превышает лимит {max_bytes // (1024 * 1024)} МБ")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}-", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _infer_metadata(filename: str, package_name: str) -> dict[str, str]:
     if filename.startswith("_forvo-"):
         return {
             "provider": "forvo",
             "match": "exact-word-human",
-            "source_label": "Forvo Mandarin (extracted from chinese-ru.apkg)",
+            "source_label": f"Forvo Mandarin (extracted from {package_name})",
         }
     if filename.startswith("_mdbg-"):
         return {
             "match": "single-syllable",
-            "source_label": "MDBG pinyin audio (extracted from chinese-ru.apkg)",
+            "source_label": f"MDBG pinyin audio (extracted from {package_name})",
         }
     if filename.startswith("_mm-"):
         return {
             "match": "exact",
-            "source_label": "Mandarin Mania audio (extracted from chinese-ru.apkg)",
+            "source_label": f"Mandarin Mania audio (extracted from {package_name})",
         }
     if filename.startswith("_azure-"):
         return {
@@ -51,17 +84,17 @@ def _infer_metadata(filename: str) -> dict[str, str]:
             "voice": AZURE_VOICE,
             "output_format": AZURE_OUTPUT_FORMAT,
             "match": "exact-pinyin-ssml",
-            "source_label": "Microsoft Azure Speech (extracted from chinese-ru.apkg)",
+            "source_label": f"Microsoft Azure Speech (extracted from {package_name})",
         }
     if filename.startswith("_tts-"):
         return {
             "provider": "edge-tts",
             "match": "tts",
-            "source_label": "Microsoft Edge TTS (extracted from chinese-ru.apkg)",
+            "source_label": f"Microsoft Edge TTS (extracted from {package_name})",
         }
     return {
         "match": "extracted",
-        "source_label": "Extracted from chinese-ru.apkg",
+        "source_label": f"Extracted from {package_name}",
     }
 
 
@@ -140,22 +173,57 @@ def bootstrap_audio(
     entries: dict[str, dict[str, str]] = {}
     mismatched: list[dict[str, str]] = []
 
-    with zipfile.ZipFile(package_path) as zf:
-        media_index: dict[str, str] = json.loads(zf.read("media").decode("utf-8"))
-        name_to_zip_key = {name: key for key, name in media_index.items()}
+    try:
+        zf_ctx = zipfile.ZipFile(package_path)
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise ValidationError(f"Не удалось открыть .apkg {package_path}: {exc}") from exc
+
+    with zf_ctx as zf:
+        names = set(zf.namelist())
+        if "collection.anki21b" in names and "collection.anki21" not in names and "collection.anki2" not in names:
+            raise ValidationError(
+                f"Пакет {package_path.name} использует сжатый формат Anki 23.10+ (collection.anki21b); "
+                "экспортируйте колоду в совместимом формате или используйте пакет, собранный hanzi-anki."
+            )
+        db_member = "collection.anki21" if "collection.anki21" in names else "collection.anki2"
+        if db_member not in names or "media" not in names:
+            raise ValidationError(
+                f"Пакет {package_path.name} не содержит ожидаемых файлов collection.anki2 и media"
+            )
+        raw_media = _read_zip_bounded(zf, "media")
+        try:
+            media_index = json.loads(raw_media.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValidationError(
+                f"Не удалось прочитать индекс media в {package_path.name} "
+                "(возможно, пакет экспортирован в бинарном protobuf-формате Anki 23.10+): "
+                f"{exc}"
+            ) from exc
+        if not isinstance(media_index, dict):
+            raise ValidationError(f"Индекс media в {package_path.name} должен быть JSON-объектом")
+        name_to_zip_key = {
+            name: key
+            for key, name in media_index.items()
+            if isinstance(key, str) and isinstance(name, str)
+        }
         with tempfile.TemporaryDirectory() as tmp_dir:
             db_path = Path(tmp_dir) / "collection.anki2"
-            db_path.write_bytes(zf.read("collection.anki2"))
-            with contextlib.closing(sqlite3.connect(db_path)) as conn:
-                field_maps = _model_field_maps(conn)
-                for mid, flds in conn.execute("SELECT mid, flds FROM notes"):
-                    parts = flds.split("\x1f")
-                    extracted = _extract_note_audio_record(parts, field_maps.get(mid))
-                    if extracted is None:
-                        continue
-                    uid, pkg_hanzi, pkg_pinyin, filename = extracted
-                    if uid in records_by_uid:
-                        package_notes[uid] = (pkg_hanzi, pkg_pinyin, filename)
+            db_path.write_bytes(_read_zip_bounded(zf, db_member))
+            try:
+                with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                    field_maps = _model_field_maps(conn)
+                    for mid, flds in conn.execute("SELECT mid, flds FROM notes"):
+                        parts = flds.split("\x1f")
+                        extracted = _extract_note_audio_record(parts, field_maps.get(mid))
+                        if extracted is None:
+                            continue
+                        uid, pkg_hanzi, pkg_pinyin, filename = extracted
+                        if uid in records_by_uid:
+                            package_notes[uid] = (pkg_hanzi, pkg_pinyin, filename)
+            except (sqlite3.DatabaseError, json.JSONDecodeError, ValueError) as exc:
+                raise ValidationError(
+                    f"Не удалось прочитать базу SQLite в {package_path.name}: {exc}"
+                ) from exc
 
         for uid, record in records_by_uid.items():
             pkg_info = package_notes.get(uid)
@@ -179,9 +247,11 @@ def bootstrap_audio(
             if not filename or not filename.startswith("_") or "/" in filename or "\\" in filename:
                 continue
             zip_key = name_to_zip_key.get(filename)
-            if zip_key is None:
+            if zip_key is None or zip_key not in names:
                 continue
-            payload = zf.read(zip_key)
+            payload = _read_zip_bounded(zf, zip_key)
+            if not payload:
+                continue
             digest = hashlib.sha256(payload).hexdigest()
             target = output_dir / filename
             if not target.is_file() or hashlib.sha256(target.read_bytes()).hexdigest() != digest:
@@ -191,7 +261,7 @@ def bootstrap_audio(
                 "sha256": digest,
                 "hanzi": pkg_hanzi,
                 "pinyin": pkg_pinyin,
-                **_infer_metadata(filename),
+                **_infer_metadata(filename, package_path.name),
             }
 
     manifest: dict[str, object] = {
@@ -201,10 +271,7 @@ def bootstrap_audio(
         "missing": [uid for uid in records_by_uid if uid not in entries],
         "mismatched": mismatched,
     }
-    manifest_path.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    _write_text_atomic(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
     return manifest
 
 
@@ -217,7 +284,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         manifest = bootstrap_audio(args.package, args.input, args.output_dir, force=args.force)
-    except (ValidationError, OSError, zipfile.BadZipFile, json.JSONDecodeError) as exc:
+    except (
+        ValidationError,
+        OSError,
+        zipfile.BadZipFile,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        sqlite3.DatabaseError,
+        KeyError,
+    ) as exc:
         print(f"Ошибка извлечения аудио: {exc}", file=sys.stderr)
         return 1
     print(f"Извлечено аудиозаписей: {len(manifest['entries'])} -> {args.output_dir}")

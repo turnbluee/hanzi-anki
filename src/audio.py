@@ -30,8 +30,8 @@ def load_audio_files(manifest_path: Path = MANIFEST_PATH) -> dict[str, AudioFile
             "Сначала запустите make bootstrap-audio или python src/download_audio.py"
         )
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as exc:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
         raise ValidationError(f"Не удалось прочитать аудиоманифест {manifest_path}: {exc}") from exc
     if not isinstance(manifest, dict):
         raise ValidationError(f"Аудиоманифест {manifest_path} должен быть JSON-объектом")
@@ -48,9 +48,21 @@ def load_audio_files(manifest_path: Path = MANIFEST_PATH) -> dict[str, AudioFile
         if not isinstance(filename, str) or not isinstance(expected_hash, str):
             raise ValidationError(f"Некорректные поля filename/sha256 для {uid!r}")
         path = manifest_path.parent / filename
-        if not filename.startswith("_") or path.name != filename or not path.is_file():
+        if (
+            not filename.startswith("_")
+            or path.name != filename
+            or "/" in filename
+            or "\\" in filename
+            or not path.is_file()
+        ):
             raise ValidationError(f"Аудиофайл для {uid!r} отсутствует или имеет небезопасное имя: {filename!r}")
-        actual_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+        try:
+            payload = path.read_bytes()
+        except OSError as exc:
+            raise ValidationError(f"Не удалось прочитать аудиофайл {filename}: {exc}") from exc
+        if not payload:
+            raise ValidationError(f"Аудиофайл для {uid!r} пуст: {filename!r}")
+        actual_hash = hashlib.sha256(payload).hexdigest()
         if actual_hash != expected_hash:
             raise ValidationError(f"Контрольная сумма аудиофайла {filename} не совпадает с манифестом")
         hanzi = metadata.get("hanzi") if isinstance(metadata.get("hanzi"), str) else None

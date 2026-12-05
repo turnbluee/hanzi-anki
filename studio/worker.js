@@ -35,13 +35,14 @@ async function ensureFontSupport(hasFont) {
   reportStatus("busy", "Подключаю поддержку шрифтов (fonttools)...");
   try {
     await pyodide.loadPackage(["fonttools", "brotli"]);
+    fontSupportLoaded = true;
   } catch {
     await pyodide.runPythonAsync(`
 import micropip
-await micropip.install(["fonttools"])
+await micropip.install(["fonttools", "brotli"])
 `);
+    fontSupportLoaded = true;
   }
-  fontSupportLoaded = true;
 }
 
 function toPythonAudioMap(audioEntries) {
@@ -58,10 +59,23 @@ function toPythonFont(fontEntry) {
   return pyodide.toPy([fontEntry.name, fontEntry.bytes]);
 }
 
+function destroyProxy(proxy) {
+  if (proxy && typeof proxy.destroy === "function") {
+    try {
+      proxy.destroy();
+    } catch {
+      // ignore already-destroyed proxy
+    }
+  }
+}
+
 function bytesProxyToBuffer(proxy) {
-  const arr = proxy.toJs({ create_proxies: false });
-  if (proxy && typeof proxy.destroy === "function") proxy.destroy();
-  return arr.buffer.slice(arr.byteOffset, arr.byteOffset + arr.byteLength);
+  try {
+    const arr = proxy.toJs({ create_proxies: false });
+    return arr.buffer.slice(arr.byteOffset, arr.byteOffset + arr.byteLength);
+  } finally {
+    destroyProxy(proxy);
+  }
 }
 
 self.onmessage = async (event) => {
@@ -95,16 +109,21 @@ self.onmessage = async (event) => {
       await ensureFontSupport(Boolean(payload.font && payload.font.bytes));
       const pyAudio = toPythonAudioMap(payload.audio);
       const pyFont = toPythonFont(payload.font);
+      let pyTuple = null;
+      let rawBytesProxy = null;
       try {
-        const pyTuple = bridge.build_project(payload.projectJson, pyAudio, pyFont);
-        const [metaJson, rawBytesProxy] = pyTuple.toJs({ depth: 1 });
-        pyTuple.destroy();
-        const meta = JSON.parse(metaJson);
+        pyTuple = bridge.build_project(payload.projectJson, pyAudio, pyFont);
+        const parts = pyTuple.toJs({ depth: 1 });
+        rawBytesProxy = parts[1];
+        const meta = JSON.parse(parts[0]);
         const buffer = bytesProxyToBuffer(rawBytesProxy);
+        rawBytesProxy = null;
         self.postMessage({ id, ok: true, result: { meta, buffer } }, [buffer]);
       } finally {
-        if (pyAudio) pyAudio.destroy();
-        if (pyFont) pyFont.destroy();
+        destroyProxy(rawBytesProxy);
+        destroyProxy(pyTuple);
+        destroyProxy(pyAudio);
+        destroyProxy(pyFont);
       }
       return;
     }
@@ -112,33 +131,46 @@ self.onmessage = async (event) => {
     if (action === "exportZip") {
       const pyAudio = toPythonAudioMap(payload.audio);
       const pyFont = toPythonFont(payload.font);
+      let pyTuple = null;
+      let rawBytesProxy = null;
       try {
-        const pyTuple = bridge.export_project_zip(payload.projectJson, pyAudio, pyFont);
-        const [metaJson, rawBytesProxy] = pyTuple.toJs({ depth: 1 });
-        pyTuple.destroy();
-        const meta = JSON.parse(metaJson);
+        pyTuple = bridge.export_project_zip(payload.projectJson, pyAudio, pyFont);
+        const parts = pyTuple.toJs({ depth: 1 });
+        rawBytesProxy = parts[1];
+        const meta = JSON.parse(parts[0]);
         const buffer = bytesProxyToBuffer(rawBytesProxy);
+        rawBytesProxy = null;
         self.postMessage({ id, ok: true, result: { meta, buffer } }, [buffer]);
       } finally {
-        if (pyAudio) pyAudio.destroy();
-        if (pyFont) pyFont.destroy();
+        destroyProxy(rawBytesProxy);
+        destroyProxy(pyTuple);
+        destroyProxy(pyAudio);
+        destroyProxy(pyFont);
       }
       return;
     }
 
     if (action === "importZip") {
       const pyZip = pyodide.toPy(payload.bytes);
+      let pyTuple = null;
+      let pyAudioDict = null;
+      let pyFontTuple = null;
+      let audioMap = null;
+      let fBytesProxy = null;
       try {
-        const pyTuple = bridge.import_project_zip(pyZip);
-        const [projectJson, pyAudioDict, pyFontTuple] = pyTuple.toJs({ depth: 1 });
-        pyTuple.destroy();
-        const project = JSON.parse(projectJson);
+        pyTuple = bridge.import_project_zip(pyZip);
+        const parts = pyTuple.toJs({ depth: 1 });
+        const project = JSON.parse(parts[0]);
+        pyAudioDict = parts[1];
+        pyFontTuple = parts[2];
 
         const audio = [];
         const transferables = [];
-        const audioMap = pyAudioDict.toJs({ depth: 1 });
-        pyAudioDict.destroy();
+        audioMap = pyAudioDict.toJs({ depth: 1 });
+        destroyProxy(pyAudioDict);
+        pyAudioDict = null;
         for (const [key, valProxy] of audioMap.entries()) {
+          audioMap.delete(key);
           const buf = bytesProxyToBuffer(valProxy);
           audio.push([key, buf]);
           transferables.push(buf);
@@ -146,15 +178,25 @@ self.onmessage = async (event) => {
 
         let font = null;
         if (pyFontTuple) {
-          const [fname, fBytesProxy] = pyFontTuple.toJs({ depth: 1 });
-          pyFontTuple.destroy();
+          const fontParts = pyFontTuple.toJs({ depth: 1 });
+          destroyProxy(pyFontTuple);
+          pyFontTuple = null;
+          fBytesProxy = fontParts[1];
           const fBuf = bytesProxyToBuffer(fBytesProxy);
-          font = { name: fname, buffer: fBuf };
+          fBytesProxy = null;
+          font = { name: fontParts[0], buffer: fBuf };
           transferables.push(fBuf);
         }
         self.postMessage({ id, ok: true, result: { project, audio, font } }, transferables);
       } finally {
-        pyZip.destroy();
+        if (audioMap) {
+          for (const valProxy of audioMap.values()) destroyProxy(valProxy);
+        }
+        destroyProxy(fBytesProxy);
+        destroyProxy(pyFontTuple);
+        destroyProxy(pyAudioDict);
+        destroyProxy(pyTuple);
+        destroyProxy(pyZip);
       }
       return;
     }

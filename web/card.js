@@ -13,7 +13,11 @@
     u: ["u", "ū", "ú", "ǔ", "ù"],
     v: ["ü", "ǖ", "ǘ", "ǚ", "ǜ"]
   };
-  var CJK_PATTERN = /[\u2e80-\u2fdf\u3400-\u4dbf\u4e00-\u9fff]|[\u{20000}-\u{2ebef}]|[\u{30000}-\u{323af}]/u;
+  var TONE_NASALS = {
+    m: ["m", "m\u0304", "ḿ", "m\u030c", "m\u0300"],
+    n: ["n", "n\u0304", "ń", "ň", "ǹ"]
+  };
+  var CJK_PATTERN = /[\u3007\u2e80-\u2fdf\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|[\u{20000}-\u{2ebef}]|[\u{30000}-\u{323af}]/u;
   // 1.0 is Hanzi Writer's default. 1.5 tolerates imprecise phone input
   // while still checking stroke order and direction.
   var HANDWRITING_LENIENCY = 1.5;
@@ -77,6 +81,8 @@
   function keyInLayout(event, layout) {
     if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
         event.ctrlKey || event.metaKey || event.altKey || !event.key || event.key.length !== 1) return null;
+    // Не подменяем уже латинские буквы на не-QWERTY раскладках (QWERTZ, AZERTY, Dvorak, Colemak).
+    if (layout === "en" && /^[a-z]$/i.test(event.key)) return event.key;
     var index = KEYBOARD_CODES.indexOf(event.code);
     var capsLock = event.getModifierState && event.getModifierState("CapsLock");
     if (index < 0) {
@@ -162,7 +168,16 @@
         }
       }
     }
-    if (index < 0) return syllable.replace(/v/g, "ü");
+    if (index < 0) {
+      for (var j = 0; j < syllable.length; j += 1) {
+        if (TONE_NASALS[syllable[j]]) {
+          var nasal = syllable[j];
+          var markedNasal = (TONE_NASALS[nasal] && TONE_NASALS[nasal][tone]) || nasal;
+          return (syllable.slice(0, j) + markedNasal + syllable.slice(j + 1)).replace(/v/g, "ü");
+        }
+      }
+      return syllable.replace(/v/g, "ü");
+    }
     var vowel = syllable[index];
     var marked = (TONE_VOWELS[vowel] && TONE_VOWELS[vowel][tone]) || vowel;
     return (syllable.slice(0, index) + marked + syllable.slice(index + 1)).replace(/v/g, "ü");
@@ -247,9 +262,18 @@
     if (expectedList.indexOf(actualClean) !== -1) {
       return { ok: true, message: "Правильно" };
     }
-    var actualNoTones = actualClean.replace(/[0-4]/g, "");
+    function syllablesWithoutTones(canonical) {
+      var list = [];
+      SYLLABLE_PATTERN.lastIndex = 0;
+      var m;
+      while ((m = SYLLABLE_PATTERN.exec(canonical)) !== null) {
+        list.push(m[1]);
+      }
+      return list.join("|");
+    }
+    var actualSyllables = syllablesWithoutTones(actualClean);
     var syllablesMatch = expectedList.some(function (exp) {
-      return actualNoTones === exp.replace(/[0-4]/g, "");
+      return actualSyllables === syllablesWithoutTones(exp);
     });
     if (syllablesMatch) {
       return { ok: false, message: "Неправильно — слоги верны, проверьте тоны." };
@@ -258,7 +282,8 @@
   }
 
   function normalizeRussian(value) {
-    return value.trim().toLowerCase().replace(/ё/g, "е").replace(/\s+/g, " ");
+    var composed = typeof value.normalize === "function" ? value.normalize("NFC") : value;
+    return composed.trim().toLowerCase().replace(/ё/g, "е").replace(/\s+/g, " ");
   }
 
   function checkRussian(value, accepted, primary) {
@@ -430,8 +455,21 @@
     }
   }
 
+  function stopActiveAudio() {
+    var active = window.chineseCardsActiveAudio;
+    if (active) {
+      try { active.pause(); } catch (_) { /* ignore */ }
+      try { active.currentTime = 0; } catch (_) { /* ignore */ }
+      window.chineseCardsActiveAudio = null;
+    }
+  }
+
   function playPronunciation(audio) {
     if (!audio) return;
+    if (window.chineseCardsActiveAudio && window.chineseCardsActiveAudio !== audio) {
+      stopActiveAudio();
+    }
+    window.chineseCardsActiveAudio = audio;
     audio.pause();
     try { audio.currentTime = 0; } catch (_) { /* metadata may not be loaded yet */ }
     var playing = audio.play();
@@ -470,7 +508,12 @@
   function unbindWritersResize() {
     if (window.chineseCardsWritersResize) {
       window.removeEventListener("resize", window.chineseCardsWritersResize);
+      window.removeEventListener("orientationchange", window.chineseCardsWritersResize);
       delete window.chineseCardsWritersResize;
+    }
+    if (window.chineseCardsWritersObserver) {
+      try { window.chineseCardsWritersObserver.disconnect(); } catch (_) { /* ignore */ }
+      delete window.chineseCardsWritersObserver;
     }
   }
 
@@ -519,6 +562,9 @@
       pending.forEach(function (item) { item.onReady(); });
     };
     script.onerror = function () {
+      if (script.parentNode && typeof script.parentNode.removeChild === "function") {
+        script.parentNode.removeChild(script);
+      }
       var pending = queues[src] || [];
       delete queues[src];
       pending.forEach(function (item) { if (item.onError) item.onError(); });
@@ -613,6 +659,7 @@
 
   function initRuToZh() {
     var session = nextSessionId();
+    stopActiveAudio();
     unbindPronunciationKey();
     unbindWritersResize();
     cleanupActiveWriters();
@@ -676,6 +723,8 @@
       pinyinInput.addEventListener("input", pinyinInput.chineseCardsInputHandler);
     }
 
+    var writerQuizStarters = [];
+
     // With the hint on, each square plays the stroke order and keeps the outline for tracing.
     function resetWriters(animate) {
       var host = document.getElementById("writers");
@@ -684,6 +733,7 @@
       var thisRun = run;
       cleanupActiveWriters();
       writers = [];
+      writerQuizStarters = [];
       squares = [];
       lastSizes = [];
       completed = [];
@@ -753,6 +803,7 @@
         function startQuiz() {
           if (session === window.chineseCardsSessionId && run === thisRun) writer.quiz(quizOptions);
         }
+        writerQuizStarters.push(startQuiz);
         var quizOptions = {
           showCharacter: false,
           showOutline: hintShown,
@@ -783,6 +834,13 @@
         else startQuiz();
       });
       saveDraft();
+      if (typeof window.requestAnimationFrame === "function") {
+        window.requestAnimationFrame(function () {
+          if (session === window.chineseCardsSessionId && run === thisRun && window.chineseCardsWritersResize) {
+            window.chineseCardsWritersResize();
+          }
+        });
+      }
     }
 
     if (typeof window.addEventListener === "function") {
@@ -800,6 +858,16 @@
         });
       };
       window.addEventListener("resize", window.chineseCardsWritersResize);
+      window.addEventListener("orientationchange", window.chineseCardsWritersResize);
+      var writersHost = document.getElementById("writers");
+      if (typeof window.ResizeObserver === "function" && writersHost) {
+        try {
+          window.chineseCardsWritersObserver = new window.ResizeObserver(function () {
+            if (window.chineseCardsWritersResize) window.chineseCardsWritersResize();
+          });
+          window.chineseCardsWritersObserver.observe(writersHost);
+        } catch (_) { /* ignore observer errors in restricted WebViews */ }
+      }
     }
 
     function currentSnapshot() {
@@ -877,7 +945,26 @@
       renderPinyinDisplay(hint, expectedPinyin, acceptedPinyin);
       hint.hidden = !hintShown;
       document.getElementById("show-hint").textContent = hintShown ? "Скрыть подсказку" : "Подсказка";
-      requestWriters(hintShown);
+      var canToggleOutline = writers.length > 0 && writers.every(function (w) {
+        return typeof w.showOutline === "function" && typeof w.hideOutline === "function";
+      });
+      var hasProgress = completed.some(Boolean) || nextStroke.some(function (n) { return n > 0; });
+      if (canToggleOutline && (!hintShown || hasProgress)) {
+        writers.forEach(function (w, idx) {
+          if (hintShown) {
+            w.showOutline();
+            if (!completed[idx] && (nextStroke[idx] || 0) === 0 && typeof w.animateCharacter === "function") {
+              w.animateCharacter({ onComplete: writerQuizStarters[idx] });
+            }
+          } else {
+            w.hideOutline();
+          }
+        });
+        showCheckButton();
+        saveDraft();
+      } else {
+        requestWriters(hintShown);
+      }
     });
     bindPress(document.getElementById("check-answer"), function () {
       blurActiveInputOnMobile();
@@ -938,6 +1025,7 @@
 
   function initZhToRu() {
     nextSessionId();
+    stopActiveAudio();
     unbindPronunciationKey();
     unbindWritersResize();
     cleanupActiveWriters();
@@ -1039,10 +1127,12 @@
     var button = document.getElementById("replay-strokes");
     var host = document.getElementById("back-writers");
     if (!button || !host) return;
+    var explicitTarget = text("field-writing-target");
     var standard = document.querySelector(".answer-side .hanzi-standard");
     var hanziText = standard ? standard.textContent.trim() : "";
+    var sourceText = (explicitTarget && explicitTarget !== "-" ? explicitTarget : "") + hanziText;
     var chars = [];
-    Array.from(hanziText).forEach(function (char) {
+    Array.from(sourceText).forEach(function (char) {
       if (CJK_PATTERN.test(char) && chars.indexOf(char) === -1) chars.push(char);
     });
     if (!chars.length) {
@@ -1131,6 +1221,7 @@
 
   function initBack(direction) {
     var session = nextSessionId();
+    stopActiveAudio();
     unbindCheckEnter();
     unbindWritersResize();
     cleanupActiveWriters();

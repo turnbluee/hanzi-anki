@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -23,9 +24,11 @@ PYODIDE_INDEX_URL = "https://cdn.jsdelivr.net/pyodide/v0.27.6/full/"
 KAITI_SOURCE_URL = (
     "https://github.com/lxgw/LxgwWenKai-Lite/releases/download/v1.530/LXGWWenKaiLite-Regular.ttf"
 )
+KAITI_SOURCE_SHA256 = "f799a538a3355877e597a0ae04050e897932c9ae7689eb9227c2953c5dd549ea"
 
 
 def _build_wheel(wheels_dir: Path) -> Path:
+    wheels_dir = wheels_dir.resolve()
     wheels_dir.mkdir(parents=True, exist_ok=True)
     for stale in wheels_dir.glob("*.whl"):
         stale.unlink()
@@ -53,14 +56,39 @@ def _build_wheel(wheels_dir: Path) -> Path:
 
 def _collect_hanzi_writer_chars() -> str:
     data_zip = ROOT / "assets" / "vendor" / "hanzi-writer-data.zip"
+    if not data_zip.is_file():
+        raise RuntimeError(f"Не найден архив данных прописи для подрезки шрифта: {data_zip}")
     chars = {chr(code) for code in range(32, 127)}
-    chars.update("，。、；：？！（）《》「」『』—…·／｜")
-    if data_zip.is_file():
-        with zipfile.ZipFile(data_zip) as zf:
-            for name in zf.namelist():
-                if name.endswith(".json") and len(name) == 6:
-                    chars.add(name[0])
+    chars.update("，。、；：？！（）《》「」『』【】“”‘’—–…·／｜～№")
+    chars.update("АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя")
+    with zipfile.ZipFile(data_zip) as zf:
+        for name in zf.namelist():
+            if not name.endswith(".json"):
+                continue
+            stem = name.rsplit("/", 1)[-1][:-5]
+            if len(stem) == 1:
+                chars.add(stem)
     return "".join(sorted(chars))
+
+
+def _download_verified_kaiti(target: Path) -> None:
+    print(f"Скачиваю KaiTi (LXGW WenKai Lite): {KAITI_SOURCE_URL}")
+    req = urllib.request.Request(KAITI_SOURCE_URL, headers={"User-Agent": "hanzi-anki-studio-builder"})
+    hasher = hashlib.sha256()
+    with urllib.request.urlopen(req, timeout=60) as resp, target.open("wb") as handle:
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            handle.write(chunk)
+    digest = hasher.hexdigest()
+    if digest != KAITI_SOURCE_SHA256:
+        target.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Не совпала контрольная сумма SHA-256 для {KAITI_SOURCE_URL}: "
+            f"ожидалось {KAITI_SOURCE_SHA256}, получено {digest}"
+        )
 
 
 def _prepare_builtin_kaiti(output_dir: Path, source_font: Path | None = None) -> Path:
@@ -75,11 +103,10 @@ def _prepare_builtin_kaiti(output_dir: Path, source_font: Path | None = None) ->
 
     with tempfile.TemporaryDirectory() as tmp:
         if source_font is not None:
-            ttf_path = source_font
+            ttf_path = source_font.resolve()
         else:
             ttf_path = Path(tmp) / "LXGWWenKaiLite-Regular.ttf"
-            print(f"Скачиваю KaiTi (LXGW WenKai Lite): {KAITI_SOURCE_URL}")
-            urllib.request.urlretrieve(KAITI_SOURCE_URL, ttf_path)
+            _download_verified_kaiti(ttf_path)
 
         with TTFont(ttf_path, recalcTimestamp=False) as font:
             options = ft_subset.Options()
@@ -100,6 +127,7 @@ def build_studio(
     fetch_kaiti: bool = False,
     kaiti_source: Path | None = None,
 ) -> Path:
+    output_dir = output_dir.resolve()
     studio_src = ROOT / "studio"
     if not studio_src.is_dir():
         raise RuntimeError(f"Не найдена папка студии: {studio_src}")

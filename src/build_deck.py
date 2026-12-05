@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+import urllib.parse
 from pathlib import Path
 
 import genanki
@@ -71,6 +72,22 @@ class RoutedCard(genanki.Card):
         super().write_to_db(cursor, timestamp, self.target_deck_id, note_id, id_gen, self.card_due or due)
 
 
+_SOUND_TAG_PREFIX_RE = re.compile(r"\[(?=sound:)", re.IGNORECASE)
+
+
+def _escape_note_field(value: str) -> str:
+    """Экранировать HTML и нейтрализовать случайные [sound:...] в текстовых полях."""
+    escaped = html.escape(value, quote=False)
+    return _SOUND_TAG_PREFIX_RE.sub("&#91;", escaped)
+
+
+def _escape_template_literal(value: str) -> str:
+    """Безопасно подставить строку в HTML-шаблон Anki без XSS и Mustache-инъекций."""
+    return (
+        html.escape(value, quote=True)
+        .replace("{{", "&#123;&#123;")
+        .replace("}}", "&#125;&#125;")
+    )
 def read_template(name: str) -> str:
     return (resolve_templates_dir() / name).read_text(encoding="utf-8")
 
@@ -143,7 +160,7 @@ def create_model(
         text = read_template(name)
         text = text.replace("__HANZI_DISPLAY_PROMPT__", _hanzi_display_html("prompt", with_font=with_font))
         text = text.replace("__HANZI_DISPLAY_ANSWER__", _hanzi_display_html("answer", with_font=with_font))
-        text = text.replace("__COURSE_ID__", html.escape(course.course_id, quote=False))
+        text = text.replace("__COURSE_ID__", _escape_template_literal(course.course_id))
         for plain, hashed in names.items():
             text = text.replace(f'src="{plain}"', f'src="{hashed}"')
             text = text.replace(f'data-src="{plain}"', f'data-src="{hashed}"')
@@ -155,7 +172,7 @@ def create_model(
             ]
             if unresolved:
                 raise RuntimeError(f"В шаблоне {name} не подставлены медиафайлы: {', '.join(unresolved)}")
-        return text.replace("__DECK_VERSION__", course.version)
+        return text.replace("__DECK_VERSION__", _escape_template_literal(course.version))
 
     css = _render_css(names, require_hashed=require_hashed, with_font=with_font)
     return genanki.Model(
@@ -184,12 +201,12 @@ def stable_guid(uid: str, *, namespace: str) -> str:
 
 
 def _audio_button_html(filename: str) -> str:
-    escaped = html.escape(filename, quote=True)
+    quoted_src = html.escape(urllib.parse.quote(filename, safe="_.-~"), quote=True)
     return (
         '<div class="pronunciation-audio">Произношение: '
         '<button type="button" class="pronunciation-play" '
         'aria-label="Воспроизвести произношение">▶</button>'
-        f'<audio preload="none" src="{escaped}"></audio></div>'
+        f'<audio preload="none" src="{quoted_src}"></audio></div>'
     )
 
 
@@ -224,15 +241,15 @@ def create_deck(
         note = genanki.Note(
             model=model,
             fields=[
-                html.escape(record.uid, quote=False),
-                html.escape(record.hanzi, quote=False),
-                html.escape(writing_target, quote=False),
-                html.escape(record.pinyin, quote=False),
-                html.escape(effective_pinyin_accepted(record), quote=False),
-                html.escape(record.russian, quote=False),
-                html.escape(effective_russian_accepted(record), quote=False),
-                html.escape(record.context, quote=False),
-                html.escape(record.notes, quote=False),
+                _escape_note_field(record.uid),
+                _escape_note_field(record.hanzi),
+                _escape_note_field(writing_target),
+                _escape_note_field(record.pinyin),
+                _escape_note_field(effective_pinyin_accepted(record)),
+                _escape_note_field(record.russian),
+                _escape_note_field(effective_russian_accepted(record)),
+                _escape_note_field(record.context),
+                _escape_note_field(record.notes),
                 audio_html,
                 "1" if translation_enabled else "",
             ],
@@ -293,7 +310,19 @@ def build_package(
         else build_shared_media(asset_records or records, assets_dir=assets_dir, course=course)
     )
     package_audio = [audio_files[record.uid].path for record in records if audio_files and record.uid in audio_files]
-    media.extend(dict.fromkeys(package_audio))
+    media_by_name: dict[str, Path] = {}
+    deduped_media: list[Path] = []
+    for path in (*media, *package_audio):
+        existing = media_by_name.get(path.name)
+        if existing is None:
+            media_by_name[path.name] = path
+            deduped_media.append(path)
+        elif existing.resolve() != path.resolve() and existing.read_bytes() != path.read_bytes():
+            raise ValidationError(
+                f"Конфликт имён медиафайлов в пакете: {path.name!r} указывает на разные файлы "
+                f"({existing} и {path})"
+            )
+    media = deduped_media
     model = create_model(media, course=course)
     writing_enabled = "writing" in course.directions
     translation_enabled = "translation" in course.directions
