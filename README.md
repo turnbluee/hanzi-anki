@@ -6,7 +6,7 @@
 - **Из командной строки (CLI):** установка одной командой (`pip install`), `hanzi-anki init / check / build` без Node.js и API-ключей.
 - **Эталонный курс:** готовые колоды курса МФТИ A1 (438 записей, 876 карточек, озвучка и шрифт KaiTi) публикуются в отдельном репозитории [turnbluee/chinese-ru-anki](https://github.com/turnbluee/chinese-ru-anki).
 
-Текущая версия генератора: **`hanzi-anki` v0.4.0**.
+Текущая версия генератора: **`hanzi-anki` v0.4.1**.
 
 ---
 

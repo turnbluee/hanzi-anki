@@ -34,6 +34,7 @@ function defaultState() {
       group_packages: false,
     },
     strict: false,
+    use_kaiti: false,
     rows: createStarterRows(),
   };
 }
@@ -55,6 +56,8 @@ const state = loadDraftState();
 const audioStore = new Map(); // key (например "audio/ni.mp3") -> Uint8Array
 const audioObjectUrls = new Map(); // key -> blob URL для предпрослушивания
 let fontStore = null; // { name: string, bytes: Uint8Array } | null
+let builtinKaitiConfig = { path: null, label: "KaiTi" };
+let builtinKaitiCache = null; // { name: string, bytes: Uint8Array } | null
 let lastDiagnostics = { errorLines: new Set(), warnLines: new Set(), errorUids: new Set(), warnUids: new Set() };
 let activeAudioRowIdx = -1;
 let engineReady = false;
@@ -73,6 +76,8 @@ const el = {
   optSubdecks: document.getElementById("opt-group-subdecks"),
   optGroupPkgs: document.getElementById("opt-group-packages"),
   optStrict: document.getElementById("opt-strict"),
+  optUseKaiti: document.getElementById("opt-use-kaiti"),
+  kaitiCheckboxLabel: document.getElementById("kaiti-checkbox-label"),
   btnNewUuid: document.getElementById("btn-new-uuid"),
   btnPickFont: document.getElementById("btn-pick-font"),
   inputFont: document.getElementById("input-font"),
@@ -164,11 +169,20 @@ function syncSettingsToDom() {
   el.optSubdecks.checked = Boolean(state.layout.group_subdecks);
   el.optGroupPkgs.checked = Boolean(state.layout.group_packages);
   el.optStrict.checked = Boolean(state.strict);
+  el.optUseKaiti.checked = Boolean(state.use_kaiti && !fontStore);
+  el.optUseKaiti.disabled = !builtinKaitiConfig.path;
+  if (!builtinKaitiConfig.path) {
+    el.kaitiCheckboxLabel.textContent = "Использовать KaiTi (не собран локально)";
+  } else {
+    el.kaitiCheckboxLabel.textContent = "Использовать KaiTi";
+  }
   if (fontStore) {
-    el.fontLabel.textContent = `${fontStore.name} (${Math.round(fontStore.bytes.byteLength / 1024)} КБ)`;
+    el.fontLabel.textContent = `Свой шрифт: ${fontStore.name} (${Math.round(fontStore.bytes.byteLength / 1024)} КБ)`;
+    el.fontLabel.hidden = false;
     el.btnClearFont.hidden = false;
   } else {
-    el.fontLabel.textContent = "Не выбран (чистая печатная форма + пропись)";
+    el.fontLabel.textContent = "";
+    el.fontLabel.hidden = true;
     el.btnClearFont.hidden = true;
   }
 }
@@ -203,14 +217,33 @@ function buildProjectPayload() {
   };
 }
 
-function collectWorkerMedia() {
+async function resolveActiveFont() {
+  if (fontStore) {
+    return { name: fontStore.name, bytes: fontStore.bytes };
+  }
+  if (state.use_kaiti && builtinKaitiConfig.path) {
+    if (!builtinKaitiCache) {
+      setEngineStatus("loading", "Загружаю встроенный шрифт KaiTi...");
+      const res = await fetch(builtinKaitiConfig.path);
+      if (!res.ok) {
+        throw new Error(`Не удалось загрузить встроенный шрифт KaiTi (${res.status})`);
+      }
+      const buf = await res.arrayBuffer();
+      builtinKaitiCache = { name: "kaiti.woff2", bytes: new Uint8Array(buf) };
+    }
+    return builtinKaitiCache;
+  }
+  return null;
+}
+
+async function collectWorkerMedia() {
   const audio = [];
   for (const row of state.rows) {
     if (row.audio && audioStore.has(row.audio)) {
       audio.push([row.audio, audioStore.get(row.audio)]);
     }
   }
-  const font = fontStore ? { name: fontStore.name, bytes: fontStore.bytes } : null;
+  const font = await resolveActiveFont();
   return { audio, font };
 }
 
@@ -310,8 +343,9 @@ function renderTable() {
 
     // Расширенные колонки
     const tdKind = document.createElement("td");
-    tdKind.className = "col-adv";
+    tdKind.className = "col-adv col-kind";
     const selectKind = document.createElement("select");
+    selectKind.className = "input-kind";
     for (const [val, label] of [["word", "слово"], ["radical", "ключ"]]) {
       const opt = document.createElement("option");
       opt.value = val;
@@ -326,11 +360,11 @@ function renderTable() {
     tdKind.appendChild(selectKind);
     tr.appendChild(tdKind);
 
-    tr.appendChild(makeInputCell("writing_target", "", "亻 или -", true));
-    tr.appendChild(makeInputCell("pinyin_accepted", "", "shui2", true));
-    tr.appendChild(makeInputCell("russian_accepted", "", "синоним1|синоним2", true));
-    tr.appendChild(makeInputCell("context", "", "уточнение", true));
-    tr.appendChild(makeInputCell("notes", "", "пояснение на обороте", true));
+    tr.appendChild(makeInputCell("writing_target", "input-writing-target", "авто (или -)", true));
+    tr.appendChild(makeInputCell("pinyin_accepted", "input-pinyin-acc", "shui2", true));
+    tr.appendChild(makeInputCell("russian_accepted", "input-russian-acc", "синоним1|синоним2", true));
+    tr.appendChild(makeInputCell("context", "input-context", "уточнение", true));
+    tr.appendChild(makeInputCell("notes", "input-notes", "пояснение на обороте", true));
 
     // Действия строки
     const tdAct = document.createElement("td");
@@ -520,6 +554,11 @@ async function bootEngine() {
       throw new Error("Не найден app-config.json (соберите студию через scripts/build_studio.py)");
     }
     const config = await cfgRes.json();
+    builtinKaitiConfig = {
+      path: config.builtinKaitiPath || null,
+      label: config.builtinKaitiLabel || "KaiTi",
+    };
+    syncSettingsToDom();
     config.baseUrl = window.location.href;
     await callWorker("init", config);
     engineReady = true;
@@ -584,6 +623,15 @@ el.optStrict.addEventListener("change", () => {
   saveDraft();
 });
 
+el.optUseKaiti.addEventListener("change", () => {
+  state.use_kaiti = el.optUseKaiti.checked;
+  if (state.use_kaiti) {
+    fontStore = null;
+  }
+  syncSettingsToDom();
+  saveDraft();
+});
+
 el.btnPickFont.addEventListener("click", () => {
   el.inputFont.value = "";
   el.inputFont.click();
@@ -594,12 +642,15 @@ el.inputFont.addEventListener("change", async () => {
   if (!file) return;
   const buf = await file.arrayBuffer();
   fontStore = { name: file.name, bytes: new Uint8Array(buf) };
+  state.use_kaiti = false;
   syncSettingsToDom();
+  saveDraft();
 });
 
 el.btnClearFont.addEventListener("click", () => {
   fontStore = null;
   syncSettingsToDom();
+  saveDraft();
 });
 
 // Обработчики таблицы
@@ -716,7 +767,7 @@ el.btnCheck.addEventListener("click", async () => {
   try {
     const report = await runWithBusy("Проверяю курс...", async () => {
       const projectJson = JSON.stringify(buildProjectPayload());
-      const { audio, font } = collectWorkerMedia();
+      const { audio, font } = await collectWorkerMedia();
       return callWorker("check", { projectJson, audio, font });
     });
     renderReport(report);
@@ -729,7 +780,7 @@ el.btnBuild.addEventListener("click", async () => {
   try {
     await runWithBusy("Проверяю и собираю .apkg...", async () => {
       const projectJson = JSON.stringify(buildProjectPayload());
-      const { audio, font } = collectWorkerMedia();
+      const { audio, font } = await collectWorkerMedia();
       const report = await callWorker("check", { projectJson, audio, font });
       if (!report.ok) {
         renderReport(report);
@@ -752,7 +803,7 @@ el.btnSaveZip.addEventListener("click", async () => {
   try {
     await runWithBusy("Упаковываю проект .zip...", async () => {
       const projectJson = JSON.stringify(buildProjectPayload());
-      const { audio, font } = collectWorkerMedia();
+      const { audio, font } = await collectWorkerMedia();
       const { meta, buffer } = await callWorker("exportZip", { projectJson, audio, font });
       downloadBlob(buffer, meta.filename, "application/zip");
     });
@@ -780,6 +831,7 @@ el.inputOpenZip.addEventListener("change", async () => {
         audioStore.set(key, new Uint8Array(buf));
       }
       fontStore = font ? { name: font.name, bytes: new Uint8Array(font.buffer) } : null;
+      state.use_kaiti = false;
       Object.assign(state, {
         course_id: project.course_id,
         name: project.name,

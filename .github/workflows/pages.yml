@@ -25,11 +25,11 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install build backend
-        run: python -m pip install --upgrade pip hatchling
+      - name: Install build backend and fonttools
+        run: python -m pip install --upgrade pip hatchling "fonttools[woff]>=4.50,<5"
 
-      - name: Build static hanzi-anki Studio site
-        run: python scripts/build_studio.py --output-dir site
+      - name: Build static hanzi-anki Studio site with built-in KaiTi
+        run: python scripts/build_studio.py --output-dir site --fetch-kaiti
 
       - name: Upload GitHub Pages artifact
         uses: actions/upload-pages-artifact@v3

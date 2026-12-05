@@ -1,7 +1,7 @@
 """Собрать статический сайт hanzi-anki Studio (для GitHub Pages и локального запуска).
 
 Результат: каталог `site/` с файлами `studio/*`, свежим wheel `wheels/hanzi_anki-*.whl`,
-`app-config.json` и `.nojekyll`.
+опциональным встроенным шрифтом KaiTi (`fonts/kaiti.woff2`), `app-config.json` и `.nojekyll`.
 """
 
 from __future__ import annotations
@@ -12,11 +12,17 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
+import urllib.request
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PYODIDE_INDEX_URL = "https://cdn.jsdelivr.net/pyodide/v0.27.6/full/"
+KAITI_SOURCE_URL = (
+    "https://github.com/lxgw/LxgwWenKai-Lite/releases/download/v1.530/LXGWWenKaiLite-Regular.ttf"
+)
 
 
 def _build_wheel(wheels_dir: Path) -> Path:
@@ -45,7 +51,55 @@ def _build_wheel(wheels_dir: Path) -> Path:
     return wheels[0]
 
 
-def build_studio(output_dir: Path) -> Path:
+def _collect_hanzi_writer_chars() -> str:
+    data_zip = ROOT / "assets" / "vendor" / "hanzi-writer-data.zip"
+    chars = {chr(code) for code in range(32, 127)}
+    chars.update("，。、；：？！（）《》「」『』—…·／｜")
+    if data_zip.is_file():
+        with zipfile.ZipFile(data_zip) as zf:
+            for name in zf.namelist():
+                if name.endswith(".json") and len(name) == 6:
+                    chars.add(name[0])
+    return "".join(sorted(chars))
+
+
+def _prepare_builtin_kaiti(output_dir: Path, source_font: Path | None = None) -> Path:
+    """Подготовить встроенный KaiTi (LXGW WenKai Lite, SIL OFL 1.1) в WOFF2."""
+    from fontTools import subset as ft_subset
+    from fontTools.ttLib import TTFont
+
+    fonts_dir = output_dir / "fonts"
+    fonts_dir.mkdir(parents=True, exist_ok=True)
+    target = fonts_dir / "kaiti.woff2"
+    chars = _collect_hanzi_writer_chars()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        if source_font is not None:
+            ttf_path = source_font
+        else:
+            ttf_path = Path(tmp) / "LXGWWenKaiLite-Regular.ttf"
+            print(f"Скачиваю KaiTi (LXGW WenKai Lite): {KAITI_SOURCE_URL}")
+            urllib.request.urlretrieve(KAITI_SOURCE_URL, ttf_path)
+
+        with TTFont(ttf_path, recalcTimestamp=False) as font:
+            options = ft_subset.Options()
+            options.name_IDs = ["*"]
+            options.name_languages = ["*"]
+            options.name_legacy = True
+            subsetter = ft_subset.Subsetter(options=options)
+            subsetter.populate(text=chars)
+            subsetter.subset(font)
+            font.flavor = "woff2"
+            font.save(target)
+    return target
+
+
+def build_studio(
+    output_dir: Path,
+    *,
+    fetch_kaiti: bool = False,
+    kaiti_source: Path | None = None,
+) -> Path:
     studio_src = ROOT / "studio"
     if not studio_src.is_dir():
         raise RuntimeError(f"Не найдена папка студии: {studio_src}")
@@ -62,10 +116,21 @@ def build_studio(output_dir: Path) -> Path:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     version = str(pyproject["project"]["version"])
 
+    builtin_kaiti_path: str | None = None
+    if fetch_kaiti or kaiti_source is not None:
+        kaiti_file = _prepare_builtin_kaiti(output_dir, source_font=kaiti_source)
+        builtin_kaiti_path = f"fonts/{kaiti_file.name}"
+        print(
+            f"Подготовлен встроенный KaiTi: {kaiti_file.name} "
+            f"({kaiti_file.stat().st_size / 1_048_576:.2f} МБ)"
+        )
+
     config = {
         "version": version,
         "wheelPath": f"wheels/{wheel.name}",
         "pyodideIndexURL": PYODIDE_INDEX_URL,
+        "builtinKaitiPath": builtin_kaiti_path,
+        "builtinKaitiLabel": "KaiTi (LXGW WenKai Lite)",
     }
     (output_dir / "app-config.json").write_text(
         json.dumps(config, ensure_ascii=False, indent=2) + "\n",
@@ -78,8 +143,19 @@ def build_studio(output_dir: Path) -> Path:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, default=ROOT / "site")
+    parser.add_argument(
+        "--fetch-kaiti",
+        action="store_true",
+        help="Скачать и подрезать встроенный открытый шрифт KaiTi (LXGW WenKai Lite) в site/fonts/kaiti.woff2",
+    )
+    parser.add_argument(
+        "--kaiti-source",
+        type=Path,
+        default=None,
+        help="Локальный TTF/WOFF2-исходник KaiTi вместо скачивания",
+    )
     args = parser.parse_args(argv)
-    out = build_studio(args.output_dir)
+    out = build_studio(args.output_dir, fetch_kaiti=args.fetch_kaiti, kaiti_source=args.kaiti_source)
     wheel = next((out / "wheels").glob("hanzi_anki-*.whl"))
     print(f"Студия собрана: {out} (wheel: {wheel.name}, {wheel.stat().st_size / 1_048_576:.2f} МБ)")
     print(f"Локальный просмотр: python -m http.server --directory {out} 8000")

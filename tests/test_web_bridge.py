@@ -128,3 +128,43 @@ def test_web_bridge_rejects_unsafe_zip_paths(tmp_path: Path):
         zf.writestr("../evil.txt", "nope")
     with pytest.raises(ValidationError, match="Небезопасный путь"):
         import_project_zip(bad_zip.read_bytes())
+
+
+def test_web_bridge_subsets_font_on_build():
+    import io
+
+    from fontTools.fontBuilder import FontBuilder
+    from fontTools.pens.ttGlyphPen import TTGlyphPen
+    from fontTools.ttLib import TTFont
+
+    chars = "茶你好猫狗书水"
+    fb = FontBuilder(1000, isTTF=True)
+    glyph_order = [".notdef"] + [f"uni{ord(c):04X}" for c in chars]
+    fb.setupGlyphOrder(glyph_order)
+    fb.setupCharacterMap({ord(c): f"uni{ord(c):04X}" for c in chars})
+    empty_glyph = TTGlyphPen(None).glyph()
+    fb.setupGlyf({name: empty_glyph for name in glyph_order})
+    fb.setupHorizontalMetrics({name: (1000, 0) for name in glyph_order})
+    fb.setupHorizontalHeader(ascent=800, descent=-200)
+    fb.setupNameTable({"familyName": "TestKaiTi", "styleName": "Regular"})
+    fb.setupOS2()
+    fb.setupPost()
+    raw_buf = io.BytesIO()
+    fb.save(raw_buf)
+
+    proj = _sample_project()
+    meta_json, apkg_bytes = build_project(
+        json.dumps(proj),
+        audio_files={"audio/tea.mp3": b"ID3\x03\x00" + b"A" * 256},
+        font_file=("TestKaiTi.ttf", raw_buf.getvalue()),
+    )
+    meta = json.loads(meta_json)
+    assert meta["filename"].endswith(".apkg")
+    with zipfile.ZipFile(io.BytesIO(apkg_bytes)) as zf:
+        media = json.loads(zf.read("media"))
+        font_key = next(k for k, v in media.items() if v.startswith("_handwriting-"))
+        with TTFont(io.BytesIO(zf.read(font_key))) as sub_font:
+            cmap = sub_font.getBestCmap()
+            assert ord("茶") in cmap and ord("你") in cmap and ord("好") in cmap
+            # Лишние символы (猫, 狗, 书, 水) должны быть вырезаны при subsetting!
+            assert ord("猫") not in cmap and ord("水") not in cmap

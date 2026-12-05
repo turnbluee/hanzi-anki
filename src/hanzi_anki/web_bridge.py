@@ -129,11 +129,58 @@ def _serialize_cards_tsv(rows: list[dict[str, Any]], audio_map: dict[str, str]) 
     return "\n".join(lines) + "\n"
 
 
+def _subset_font_for_course(
+    font_bytes: bytes,
+    font_name: str,
+    rows: list[dict[str, Any]],
+) -> tuple[str, bytes]:
+    """Подрезать шрифт строго под символы курса в лёгкий WOFF2 (если установлен fontTools)."""
+    chars: set[str] = {chr(code) for code in range(32, 127)}
+    for row in rows:
+        for field in ("hanzi", "writing_target"):
+            val = str(row.get(field) or "")
+            if field == "writing_target" and val.strip() == "-":
+                continue
+            chars.update(ch for ch in val if not ch.isspace())
+    try:
+        from fontTools import subset as ft_subset
+        from fontTools.ttLib import TTFont
+
+        with TTFont(io.BytesIO(font_bytes), recalcTimestamp=False) as font:
+            options = ft_subset.Options()
+            options.name_IDs = ["*"]
+            options.name_languages = ["*"]
+            options.name_legacy = True
+            subsetter = ft_subset.Subsetter(options=options)
+            subsetter.populate(text="".join(sorted(chars)))
+            subsetter.subset(font)
+            out = io.BytesIO()
+            try:
+                font.flavor = "woff2"
+                font.save(out)
+                stem = Path(font_name).stem or "handwriting"
+                return f"{stem}.woff2", out.getvalue()
+            except Exception:
+                # Если brotli недоступен — сохраняем подрезанный TTF/OTF.
+                font.flavor = None
+                out = io.BytesIO()
+                font.save(out)
+                suffix = Path(font_name).suffix.lower()
+                if suffix not in (".ttf", ".otf"):
+                    suffix = ".ttf"
+                stem = Path(font_name).stem or "handwriting"
+                return f"{stem}{suffix}", out.getvalue()
+    except Exception:
+        return font_name, font_bytes
+
+
 def _materialize_project(
     course_dir: Path,
     project: dict[str, Any],
     audio_files: dict[str, bytes] | None = None,
     font_file: tuple[str, bytes] | None = None,
+    *,
+    subset_font: bool = False,
 ) -> Path:
     course_dir.mkdir(parents=True, exist_ok=True)
     audio_map: dict[str, str] = {}
@@ -159,9 +206,15 @@ def _materialize_project(
             audio_map[key] = rel
             audio_map[rel] = rel
 
+    rows = project.get("rows")
+    if not isinstance(rows, list):
+        raise ValidationError("Поле 'rows' должно быть списком карточек")
+
     font_relpath: str | None = None
     if font_file is not None and font_file[1]:
         fname, fbytes = font_file
+        if subset_font:
+            fname, fbytes = _subset_font_for_course(bytes(fbytes), fname, rows)
         fonts_dir = course_dir / "fonts"
         fonts_dir.mkdir(parents=True, exist_ok=True)
         safe_font = _safe_filename(fname, "handwriting.woff2")
@@ -169,10 +222,6 @@ def _materialize_project(
             safe_font += ".woff2"
         (fonts_dir / safe_font).write_bytes(bytes(fbytes))
         font_relpath = f"fonts/{safe_font}"
-
-    rows = project.get("rows")
-    if not isinstance(rows, list):
-        raise ValidationError("Поле 'rows' должно быть списком карточек")
 
     (course_dir / "course.toml").write_text(
         _serialize_course_toml(project, font_relpath=font_relpath),
@@ -259,6 +308,7 @@ def build_project(
             project,
             audio_files=audio_files,
             font_file=font_file,
+            subset_font=True,
         )
         out_dir = tmp_path / "dist"
         assets_dir = tmp_path / "assets"

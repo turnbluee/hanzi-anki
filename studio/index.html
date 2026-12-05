@@ -66,7 +66,7 @@
       <div class="toggles-row">
         <label class="checkbox">
           <input id="dir-writing" type="checkbox" checked />
-          <span>Письмо (русский → пропись + pinyin)</span>
+          <span>Прописи и письмо (русский → пропись от руки + pinyin)</span>
         </label>
         <label class="checkbox">
           <input id="dir-translation" type="checkbox" checked />
@@ -82,13 +82,31 @@
         </label>
         <label class="checkbox">
           <input id="opt-strict" type="checkbox" />
-          <span>Строгая проверка (замечания как ошибки)</span>
+          <span>Строгая проверка</span>
         </label>
       </div>
 
+      <div class="font-row">
+        <span class="font-row-title">Рукописный шрифт <small>(рядом с печатным через «│»):</small></span>
+        <label class="checkbox">
+          <input id="opt-use-kaiti" type="checkbox" />
+          <span id="kaiti-checkbox-label">Использовать KaiTi</span>
+        </label>
+        <span class="font-divider" aria-hidden="true">·</span>
+        <button id="btn-pick-font" class="link-btn" type="button">Загрузить свой шрифт</button>
+        <input id="input-font" type="file" accept=".woff2,.woff,.ttf,.otf" hidden />
+        <span id="font-label" class="font-pill" hidden></span>
+        <button id="btn-clear-font" class="icon-mini" type="button" title="Убрать свой шрифт" hidden>✕</button>
+      </div>
+
+      <p class="panel-note handwriting-hint">
+        Прописи (порядок и направление черт для 9574 иероглифов) работают автоматически — загружать ничего не нужно.
+        Для отдельной карточки можно выбрать конкретный знак (например, <code>亻</code> для <code>人 / 亻</code>) или отключить пропись знаком <code>-</code> в столбце «Что прописывать» («Расширенные колонки»).
+      </p>
+
       <details class="extra-settings">
-        <summary>Дополнительно: ID курса и учебный рукописный шрифт</summary>
-        <div class="extra-settings-body">
+        <summary>Дополнительно: постоянный ID курса (<code>course_id</code>)</summary>
+        <div class="extra-settings-body single-col">
           <label class="field">
             <span>Постоянный UUID курса (<code>course_id</code>)</span>
             <div class="inline-control">
@@ -98,16 +116,6 @@
               </button>
             </div>
           </label>
-
-          <div class="field">
-            <span>Рукописный шрифт (<code>.woff2</code> / <code>.ttf</code>, необязательно)</span>
-            <div class="inline-control">
-              <button id="btn-pick-font" class="btn btn-secondary btn-sm" type="button">Выбрать шрифт</button>
-              <input id="input-font" type="file" accept=".woff2,.woff,.ttf,.otf" hidden />
-              <span id="font-label" class="muted">Не выбран (чистая печатная форма + пропись)</span>
-              <button id="btn-clear-font" class="btn btn-ghost btn-sm" type="button" hidden>Убрать</button>
-            </div>
-          </div>
         </div>
       </details>
     </section>
@@ -145,12 +153,14 @@
               <th class="col-russian">Перевод *</th>
               <th class="col-group">Урок / группа</th>
               <th class="col-audio">Озвучка MP3</th>
-              <th class="col-adv">Тип</th>
-              <th class="col-adv">Цель письма</th>
-              <th class="col-adv">Доп. pinyin</th>
-              <th class="col-adv">Синонимы (через |)</th>
-              <th class="col-adv">Контекст</th>
-              <th class="col-adv">Заметки</th>
+              <th class="col-adv col-kind">Тип</th>
+              <th class="col-adv col-writing-target" title="Оставьте пустым — прописывается весь иероглиф. Для ключей через / укажите один знак (например, 亻 для 人 / 亻), а чтобы отключить пропись на этой карточке, поставьте дефис (-).">
+                Что прописывать <span class="help-dot" aria-hidden="true">?</span>
+              </th>
+              <th class="col-adv col-pinyin-acc">Доп. pinyin</th>
+              <th class="col-adv col-russian-acc">Синонимы (через |)</th>
+              <th class="col-adv col-context">Контекст</th>
+              <th class="col-adv col-notes">Заметки</th>
               <th class="col-actions" aria-label="Действия"></th>
             </tr>
           </thead>

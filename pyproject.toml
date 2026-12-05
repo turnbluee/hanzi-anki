@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hanzi-anki"
-version = "0.4.0"
+version = "0.4.1"
 description = "Офлайн-генератор карточек Anki для изучения китайского языка с рукописной прописью и проверкой ответов"
 readme = "README.md"
 license = "MIT"
