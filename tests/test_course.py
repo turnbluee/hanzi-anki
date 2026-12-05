@@ -5,9 +5,11 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tomllib
 import zipfile
 from pathlib import Path
@@ -631,6 +633,26 @@ def test_init_course_and_hanzi_anki_cli(tmp_path: Path):
         assert mit_full in writer_text
         assert arphic_full in data_text
         assert "Make Me a Hanzi" in data_text
+
+
+def test_cli_handles_non_utf8_windows_stdio(tmp_path: Path):
+    """CLI не должен падать с UnicodeEncodeError при cp1252 в stdout/stderr (Windows CI)."""
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "cp1252"
+    course_dir = tmp_path / "Мой курс"
+    script = str(ROOT / "src" / "build_course.py")
+    for args in (
+        ["init", str(course_dir), "--name", "Мой китайский"],
+        ["check", str(course_dir), "--strict"],
+        ["build", str(course_dir)],
+    ):
+        res = subprocess.run(
+            [sys.executable, script, *args],
+            env=env,
+            capture_output=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr.decode("utf-8", errors="replace")
 
 
 def test_generator_version_stays_in_sync():

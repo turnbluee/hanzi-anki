@@ -323,7 +323,18 @@ def init_course(
     return course_dir
 
 
+def _configure_stdio_utf8() -> None:
+    """Гарантировать вывод UTF-8 в stdout/stderr (критично на Windows с cp1252)."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: list[str] | None = None, *, prog: str | None = None, version: str | None = None) -> int:
+    _configure_stdio_utf8()
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     if version is not None:
         parser.add_argument("--version", action="version", version=f"%(prog)s {version}")
