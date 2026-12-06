@@ -7,6 +7,7 @@ import hashlib
 import re
 import struct
 import tomllib
+import unicodedata
 import uuid
 import zlib
 from collections import defaultdict
@@ -52,6 +53,12 @@ KNOWN_WARNING_CODES = frozenset({
     "group-case-collision",
 })
 ALLOWED_FONT_SUFFIXES = frozenset({".woff2", ".woff", ".ttf", ".otf"})
+ALLOWED_AUDIO_SUFFIXES = frozenset({".mp3", ".wav", ".ogg", ".m4a", ".opus", ".flac"})
+_WINDOWS_RESERVED_STEMS = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
 SAFE_PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 _TOP_LEVEL_KEYS = frozenset({
@@ -212,15 +219,17 @@ def _has_invalid_deck_hierarchy(value: str) -> bool:
 def _validate_package_name(package_name: str, config_path: Path, field_label: str = "package_name") -> None:
     if not package_name:
         return
+    base_device = package_name.split(".", 1)[0].upper()
     if (
         "/" in package_name
         or "\\" in package_name
         or ".." in package_name
         or not SAFE_PACKAGE_NAME_RE.fullmatch(package_name)
+        or base_device in _WINDOWS_RESERVED_STEMS
     ):
         raise ValidationError(
             f"{config_path}: {field_label} {package_name!r} должен быть безопасным именем файла "
-            "(латиница, цифры, '.', '_', '-', без путей)"
+            "(латиница, цифры, '.', '_', '-', без путей и зарезервированных имён Windows)"
         )
 
 
@@ -237,8 +246,8 @@ def load_course_config(path: str | Path) -> CourseConfig:
 
     _check_keys("корне", raw, _TOP_LEVEL_KEYS, config_path)
     schema_version = raw.get("schema_version")
-    if schema_version != 1 or isinstance(schema_version, bool):
-        raise ValidationError(f"{config_path}: поддерживается только schema_version = 1")
+    if type(schema_version) is not int or schema_version != 1:
+        raise ValidationError(f"{config_path}: поддерживается только целочисленное schema_version = 1")
 
     course_id = _require_str(raw, "course_id", config_path)
     _validate_course_id(course_id, config_path)
@@ -288,9 +297,16 @@ def load_course_config(path: str | Path) -> CourseConfig:
         raise ValidationError(f"{config_path}: [layout.package_names] должен быть таблицей")
     pkg_names_pairs: list[tuple[str, str]] = []
     seen_stems: set[str] = set()
+    seen_groups: set[str] = set()
     for group_key, stem_val in raw_pkg_names.items():
         if not isinstance(group_key, str) or not group_key.strip():
             raise ValidationError(f"{config_path}: ключ в [layout.package_names] должен быть непустой строкой")
+        cleaned_group = group_key.strip()
+        if cleaned_group in seen_groups:
+            raise ValidationError(
+                f"{config_path}: повторяющаяся группа {cleaned_group!r} в [layout.package_names]"
+            )
+        seen_groups.add(cleaned_group)
         if not isinstance(stem_val, str) or not stem_val.strip():
             raise ValidationError(
                 f"{config_path}: значение для {group_key!r} в [layout.package_names] должно быть непустой строкой"
@@ -302,7 +318,7 @@ def load_course_config(path: str | Path) -> CourseConfig:
                 f"{config_path}: повторяющееся имя пакета {cleaned_stem!r} в [layout.package_names]"
             )
         seen_stems.add(cleaned_stem.casefold())
-        pkg_names_pairs.append((group_key.strip(), cleaned_stem))
+        pkg_names_pairs.append((cleaned_group, cleaned_stem))
 
     layout = LayoutConfig(
         group_subdecks=group_subdecks,
@@ -373,10 +389,17 @@ def effective_writing_target(record: CardRecord) -> str:
 
 
 def effective_russian_accepted(record: CardRecord) -> str:
-    """Основной перевод всегда принимается автоматически вместе с дополнительными вариантами."""
+    """Основной перевод всегда принимается автоматически вместе с дополнительными вариантами.
+
+    Если сам основной перевод содержит литерал '|', не дублируем его в поле вариантов,
+    разделяемых '|', чтобы клиент не дробил его на отдельные подстроки (основное поле
+    Russian проверяется в card.js отдельно без разбиения по '|').
+    """
     options: list[str] = []
     seen: set[str] = set()
-    raw_items = [record.russian]
+    raw_items: list[str] = []
+    if "|" not in record.russian:
+        raw_items.append(record.russian)
     if record.russian_accepted:
         raw_items.extend(record.russian_accepted.split("|"))
     for item in raw_items:
@@ -442,6 +465,7 @@ def read_course_tsv(
 
         records: list[CardRecord] = []
         seen: dict[str, int] = {}
+        seen_nfc: dict[str, tuple[str, int]] = {}
         try:
             for row in reader:
                 line = reader.line_num
@@ -456,6 +480,7 @@ def read_course_tsv(
                         f"{source}, строка {line}: недопустимый управляющий символ U+001F (разделитель полей Anki)"
                     )
                 uid = row["uid"].strip()
+                uid_nfc = unicodedata.normalize("NFC", uid)
                 hanzi = row["hanzi"].strip()
                 pinyin = row["pinyin"].strip()
                 russian = row["russian"].strip()
@@ -473,6 +498,11 @@ def read_course_tsv(
                     errors.append("UID пуст")
                 elif uid in seen:
                     errors.append(f"UID {uid!r} дублируется (первая запись: строка {seen[uid]})")
+                elif uid_nfc in seen_nfc:
+                    prev_uid, prev_line = seen_nfc[uid_nfc]
+                    errors.append(
+                        f"UID {uid!r} конфликтует по Unicode NFC с {prev_uid!r} (строка {prev_line})"
+                    )
                 if not hanzi:
                     errors.append("Hanzi пуст")
                 if not russian:
@@ -533,6 +563,7 @@ def read_course_tsv(
                     raise ValidationError(f"{source}, строка {line}: " + "; ".join(errors))
 
                 seen[uid] = line
+                seen_nfc[uid_nfc] = (uid, line)
                 records.append(
                     CardRecord(
                         uid=uid,
@@ -550,8 +581,8 @@ def read_course_tsv(
                         audio=audio,
                     )
                 )
-        except UnicodeDecodeError as exc:
-            raise ValidationError(f"Не удалось прочитать TSV {source} как UTF-8: {exc}") from exc
+        except (UnicodeDecodeError, csv.Error) as exc:
+            raise ValidationError(f"Не удалось прочитать TSV {source}: {exc}") from exc
 
     if not records:
         raise ValidationError(f"{source}: TSV не содержит записей (после строки 1)")
@@ -599,6 +630,19 @@ def check_course(
                     Diagnostic(
                         code="missing-audio",
                         message=f"не найден или пуст аудиофайл {record.audio!r}",
+                        source=config.source,
+                        line=record.line,
+                        uid=record.uid,
+                    )
+                )
+            elif audio_path.suffix.lower() not in ALLOWED_AUDIO_SUFFIXES:
+                errors.append(
+                    Diagnostic(
+                        code="invalid-audio",
+                        message=(
+                            f"неподдерживаемый тип аудиофайла {record.audio!r} "
+                            f"(ожидается: {', '.join(sorted(ALLOWED_AUDIO_SUFFIXES))})"
+                        ),
                         source=config.source,
                         line=record.line,
                         uid=record.uid,
@@ -776,6 +820,31 @@ def check_course(
                         source=config.root / "course.toml",
                     )
                 )
+
+    # 2c. Проверка уникальности рассчитанных 31-битных ID колод Anki (защита от хеш-коллизии).
+    groups_for_ids = (
+        list(dict.fromkeys(r.group for r in loaded.records))
+        if (config.layout.group_subdecks and any(r.group for r in loaded.records))
+        else [""]
+    )
+    seen_deck_ids: dict[int, tuple[str, str]] = {course_model_id(config): ("model", "")}
+    for group in groups_for_ids:
+        for direction in ("writing", "translation"):
+            did = course_deck_id(config, direction, group)
+            prev = seen_deck_ids.get(did)
+            if prev is not None:
+                errors.append(
+                    Diagnostic(
+                        code="deck-id-collision",
+                        message=(
+                            f"коллизия ID колоды Anki ({did}): ({prev[0]!r}, {prev[1]!r}) "
+                            f"и ({direction!r}, {group!r}); переименуйте одну из групп"
+                        ),
+                        source=config.root / "course.toml",
+                    )
+                )
+            else:
+                seen_deck_ids[did] = (direction, group)
 
     # 3. Покрытие данных порядка черт для активных целей письма.
     records_list = list(loaded.records)

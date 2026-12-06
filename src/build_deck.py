@@ -3,8 +3,15 @@
 from __future__ import annotations
 
 import html
+import itertools
+import json
+import os
 import re
+import sqlite3
+import tempfile
+import time
 import urllib.parse
+import zipfile
 from pathlib import Path
 
 import genanki
@@ -82,12 +89,13 @@ def _escape_note_field(value: str) -> str:
 
 
 def _escape_template_literal(value: str) -> str:
-    """Безопасно подставить строку в HTML-шаблон Anki без XSS и Mustache-инъекций."""
-    return (
+    """Безопасно подставить строку в HTML-шаблон Anki без XSS, Mustache и [sound:...]-инъекций."""
+    escaped = (
         html.escape(value, quote=True)
         .replace("{{", "&#123;&#123;")
         .replace("}}", "&#125;&#125;")
     )
+    return _SOUND_TAG_PREFIX_RE.sub("&#91;", escaped)
 def read_template(name: str) -> str:
     return (resolve_templates_dir() / name).read_text(encoding="utf-8")
 
@@ -223,12 +231,14 @@ def create_deck(
     *,
     translation_deck_id: int,
     course: CourseConfig,
+    due_by_uid: dict[str, int] | None = None,
 ) -> genanki.Deck:
     writing_enabled = "writing" in course.directions
     translation_enabled = "translation" in course.directions
 
     deck = genanki.Deck(deck_id, deck_name)
     for position, record in enumerate(records, start=1):
+        card_due = due_by_uid.get(record.uid, position) if due_by_uid else position
         audio_html = (
             _audio_button_html(audio_files[record.uid].path.name)
             if audio_files and record.uid in audio_files
@@ -257,7 +267,7 @@ def create_deck(
             guid=course_guid(course, record.uid),
         )
         note.cards = [
-            RoutedCard(card, deck_id if card.ord == 0 else translation_deck_id, due=position)
+            RoutedCard(card, deck_id if card.ord == 0 else translation_deck_id, due=card_due)
             for card in note.cards
         ]
         deck.add_note(note)
@@ -286,6 +296,38 @@ def build_shared_media(
     return media
 
 
+def _write_apkg_atomic(package: genanki.Package, output_path: Path) -> None:
+    """Упаковать .apkg без утечки временного SQLite-файла genanki и с атомарной заменой."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_apkg_name = tempfile.mkstemp(dir=output_path.parent, prefix=f".{output_path.stem}-", suffix=".apkg.tmp")
+    os.close(fd)
+    tmp_apkg = Path(tmp_apkg_name)
+    try:
+        with tempfile.TemporaryDirectory() as db_tmp:
+            db_path = Path(db_tmp) / "collection.anki2"
+            conn = sqlite3.connect(db_path)
+            try:
+                cursor = conn.cursor()
+                timestamp = time.time()
+                id_gen = itertools.count(int(timestamp * 1000))
+                package.write_to_db(cursor, timestamp, id_gen)
+                conn.commit()
+            finally:
+                conn.close()
+
+            with zipfile.ZipFile(tmp_apkg, "w", compression=zipfile.ZIP_DEFLATED) as outzip:
+                outzip.write(db_path, "collection.anki2")
+                media_index = dict(enumerate(package.media_files))
+                media_json = {idx: os.path.basename(path) for idx, path in media_index.items()}
+                outzip.writestr("media", json.dumps(media_json))
+                for idx, path in media_index.items():
+                    outzip.write(path, str(idx))
+        os.replace(tmp_apkg, output_path)
+    except BaseException:
+        tmp_apkg.unlink(missing_ok=True)
+        raise
+
+
 def build_package(
     deck_specs: list[tuple[list[CardRecord], int, str]],
     output_path: Path,
@@ -296,6 +338,7 @@ def build_package(
     assets_dir: Path = DEFAULT_OUTPUT,
     shared_media: list[Path] | None = None,
     course: CourseConfig,
+    due_by_uid: dict[str, int] | None = None,
 ) -> Path:
     """Build a package; all packages of one course share one note type and stroke data."""
     records = [record for deck_records, _, _ in deck_specs for record in deck_records]
@@ -304,26 +347,32 @@ def build_package(
     uids = [record.uid for record in records]
     if len(uids) != len(set(uids)):
         raise ValidationError("Одна запись попала в несколько наборов одного пакета")
-    media = (
+    base_shared_media = (
         list(shared_media)
         if shared_media is not None
         else build_shared_media(asset_records or records, assets_dir=assets_dir, course=course)
     )
+    # Шаблонизатор получает только проверенные служебные ассеты, чтобы аудиоманифест не мог
+    # подменить _card.js / _hanzi-data.js / _hanzi-writer.min.js / _handwriting.*.
+    model = create_model(base_shared_media, course=course)
+
     package_audio = [audio_files[record.uid].path for record in records if audio_files and record.uid in audio_files]
-    media_by_name: dict[str, Path] = {}
+    media_by_name_cf: dict[str, Path] = {}
     deduped_media: list[Path] = []
-    for path in (*media, *package_audio):
-        existing = media_by_name.get(path.name)
+    for path in (*base_shared_media, *package_audio):
+        name_cf = path.name.casefold()
+        existing = media_by_name_cf.get(name_cf)
         if existing is None:
-            media_by_name[path.name] = path
+            media_by_name_cf[name_cf] = path
             deduped_media.append(path)
-        elif existing.resolve() != path.resolve() and existing.read_bytes() != path.read_bytes():
+        elif existing.name != path.name or (
+            existing.resolve() != path.resolve() and existing.read_bytes() != path.read_bytes()
+        ):
             raise ValidationError(
-                f"Конфликт имён медиафайлов в пакете: {path.name!r} указывает на разные файлы "
+                f"Конфликт имён медиафайлов в пакете: {path.name!r} конфликтует с {existing.name!r} "
                 f"({existing} и {path})"
             )
     media = deduped_media
-    model = create_model(media, course=course)
     writing_enabled = "writing" in course.directions
     translation_enabled = "translation" in course.directions
 
@@ -340,6 +389,7 @@ def build_package(
                 audio_files,
                 translation_deck_id=translation_id,
                 course=course,
+                due_by_uid=due_by_uid,
             )
             decks.append(primary_deck)
             if translation_enabled:
@@ -355,10 +405,11 @@ def build_package(
                     audio_files,
                     translation_deck_id=translation_id,
                     course=course,
+                    due_by_uid=due_by_uid,
                 )
             )
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    genanki.Package(decks, media_files=[str(path) for path in media]).write_to_file(str(output_path))
+    package = genanki.Package(decks, media_files=[str(path) for path in media])
+    _write_apkg_atomic(package, output_path)
     if not output_path.is_file() or output_path.stat().st_size == 0:
         raise RuntimeError(f"Сборка не создала непустой файл {output_path}")
     return output_path

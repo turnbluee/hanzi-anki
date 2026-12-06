@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import re
 import sqlite3
 import sys
+import tempfile
 import uuid
 import zipfile
 from collections import OrderedDict
@@ -180,25 +182,14 @@ def build_course(
 
     config = loaded.config
     target_dir = Path(output_dir) if output_dir is not None else (config.root / "dist")
-    resolved_assets = assets_dir if assets_dir is not None else (target_dir / ".assets")
 
     records = list(loaded.records)
-    audio_files = _prepare_course_audio(
-        config,
-        records,
-        resolved_assets,
-        audio_manifest=audio_manifest,
-    )
-    shared_media = build_shared_media(
-        records,
-        assets_dir=resolved_assets,
-        course=config,
-        data_package=data_package,
-    )
-
     subdeck_groups = _group_records_for_subdecks(config, records)
     deck_specs: list[tuple[list[CardRecord], int, str]] = []
     translation_decks: dict[int, tuple[int, str]] = {}
+    # Единые стабильные позиции due для конечной колоды (чтобы group_packages при
+    # group_subdecks = false не меняли due карточки относительно полного пакета).
+    due_by_uid: dict[str, int] = {}
 
     for group, group_records in subdeck_groups:
         writing_id = course_deck_id(config, "writing", group)
@@ -206,6 +197,8 @@ def build_course(
         writing_name, translation_name = _deck_names(config, group)
         deck_specs.append((group_records, writing_id, writing_name))
         translation_decks[writing_id] = (translation_id, translation_name)
+        for pos, rec in enumerate(group_records, start=1):
+            due_by_uid[rec.uid] = pos
 
     target_dir.mkdir(parents=True, exist_ok=True)
     outputs: list[Path] = []
@@ -214,55 +207,78 @@ def build_course(
     used_names: set[str] = {main_filename.casefold()}
     explicit_names = config.layout.package_names_map
 
-    if config.layout.group_packages:
-        package_groups = _group_records_for_packages(records)
-        # Заранее резервируем все явно заданные имена пакетов, чтобы автогенерируемые
-        # имена ранних групп (например stem-group-01.apkg) не перехватывали их.
-        reserved_explicit: set[str] = set()
-        for group, _ in package_groups:
-            if group in explicit_names:
-                exp_file = f"{explicit_names[group]}.apkg"
-                exp_cf = exp_file.casefold()
-                if exp_cf in used_names or exp_cf in reserved_explicit:
-                    raise ValidationError(
-                        f"Имя погруппового пакета {exp_file!r} конфликтует с другим пакетом этого выпуска"
-                    )
-                reserved_explicit.add(exp_cf)
-        used_names.update(reserved_explicit)
+    # При отсутствии явного assets_dir используем изолированный временный каталог,
+    # чтобы параллельные сборки не удаляли ассеты друг у друга.
+    with contextlib.ExitStack() as stack:
+        if assets_dir is not None:
+            resolved_assets = assets_dir
+        else:
+            resolved_assets = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="hanzi-assets-")))
 
-        for index, (group, group_records) in enumerate(package_groups, start=1):
-            deck_group = group if config.layout.group_subdecks else ""
-            writing_id = course_deck_id(config, "writing", deck_group)
-            translation_id = course_deck_id(config, "translation", deck_group)
-            writing_name, translation_name = _deck_names(config, deck_group)
-            pkg_translation = {writing_id: (translation_id, translation_name)}
-            if group in explicit_names:
-                filename = f"{explicit_names[group]}.apkg"
-            else:
-                filename = _unique_group_filename(stem, group, index, used_names, {})
-            outputs.append(
-                build_package(
-                    [(group_records, writing_id, writing_name)],
-                    target_dir / filename,
-                    records,
-                    audio_files,
-                    translation_decks=pkg_translation,
-                    shared_media=shared_media,
-                    course=config,
-                )
-            )
-
-    outputs.append(
-        build_package(
-            deck_specs,
-            target_dir / main_filename,
+        audio_files = _prepare_course_audio(
+            config,
             records,
-            audio_files,
-            translation_decks=translation_decks,
-            shared_media=shared_media,
-            course=config,
+            resolved_assets,
+            audio_manifest=audio_manifest,
         )
-    )
+        shared_media = build_shared_media(
+            records,
+            assets_dir=resolved_assets,
+            course=config,
+            data_package=data_package,
+        )
+
+        if config.layout.group_packages:
+            package_groups = _group_records_for_packages(records)
+            # Заранее резервируем все явно заданные имена пакетов, чтобы автогенерируемые
+            # имена ранних групп (например stem-group-01.apkg) не перехватывали их.
+            reserved_explicit: set[str] = set()
+            for group, _ in package_groups:
+                if group in explicit_names:
+                    exp_file = f"{explicit_names[group]}.apkg"
+                    exp_cf = exp_file.casefold()
+                    if exp_cf in used_names or exp_cf in reserved_explicit:
+                        raise ValidationError(
+                            f"Имя погруппового пакета {exp_file!r} конфликтует с другим пакетом этого выпуска"
+                        )
+                    reserved_explicit.add(exp_cf)
+            used_names.update(reserved_explicit)
+
+            for index, (group, group_records) in enumerate(package_groups, start=1):
+                deck_group = group if config.layout.group_subdecks else ""
+                writing_id = course_deck_id(config, "writing", deck_group)
+                translation_id = course_deck_id(config, "translation", deck_group)
+                writing_name, translation_name = _deck_names(config, deck_group)
+                pkg_translation = {writing_id: (translation_id, translation_name)}
+                if group in explicit_names:
+                    filename = f"{explicit_names[group]}.apkg"
+                else:
+                    filename = _unique_group_filename(stem, group, index, used_names, {})
+                outputs.append(
+                    build_package(
+                        [(group_records, writing_id, writing_name)],
+                        target_dir / filename,
+                        records,
+                        audio_files,
+                        translation_decks=pkg_translation,
+                        shared_media=shared_media,
+                        course=config,
+                        due_by_uid=due_by_uid,
+                    )
+                )
+
+        outputs.append(
+            build_package(
+                deck_specs,
+                target_dir / main_filename,
+                records,
+                audio_files,
+                translation_decks=translation_decks,
+                shared_media=shared_media,
+                course=config,
+                due_by_uid=due_by_uid,
+            )
+        )
     return outputs
 
 

@@ -15,7 +15,7 @@ export const STUDIO_COLUMNS = [
   "audio",
 ];
 
-const HEADER_ALIASES = {
+const HEADER_ALIASES = Object.assign(Object.create(null), {
   uid: "uid",
   id: "uid",
   код: "uid",
@@ -76,16 +76,16 @@ const HEADER_ALIASES = {
   аудио: "audio",
   озвучка: "audio",
   "озвучка mp3": "audio",
-};
+});
 
-const KIND_ALIASES = {
+const KIND_ALIASES = Object.assign(Object.create(null), {
   word: "word",
   слово: "word",
   radical: "radical",
   ключ: "radical",
-};
+});
 
-const CJK_RE = /[\u3007\u2e80-\u2fdf\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|[\u{20000}-\u{2ebef}]|[\u{30000}-\u{323af}]/u;
+const CJK_RE = /[\u3007\u2e80-\u2e99\u2e9b-\u2ef3\u2f00-\u2fd5\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|[\u{20000}-\u{2ee5f}]|[\u{2f800}-\u{2fa1f}]|[\u{30000}-\u{323af}]/u;
 
 function normalizeHeaderName(col) {
   return String(col || "")
@@ -130,12 +130,28 @@ export function slugifyUid(pinyin, fallbackIndex, usedUids) {
 
 function detectDelimiter(text) {
   const firstLine = text.split(/\r?\n/).find((line) => line.trim().length > 0) || "";
-  if (firstLine.includes("\t")) return "\t";
-  // Считаем разделители вне кавычек, чтобы запятые внутри "чай, напиток" не ломали CSV с ';'.
+  // Считаем разделители вне кавычек, чтобы таб или запятая внутри "..." не сбивали формат.
   const unquoted = firstLine.replace(/"(?:[^"]|"")*"/g, "");
+  if (unquoted.includes("\t")) return "\t";
   const semicolons = (unquoted.match(/;/g) || []).length;
   const commas = (unquoted.match(/,/g) || []).length;
   return semicolons > commas ? ";" : ",";
+}
+
+function isPlainUniformTsv(text) {
+  // Если каждая непустая строка имеет ту же ширину по \t, что и первая строка,
+  // то перед нами обычный cards.tsv (QUOTE_NONE без многострочных кавычек Excel).
+  const lines = text.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  if (!lines.length) return true;
+  const width = lines[0].split("\t").length;
+  return width >= 2 && lines.every((line) => line.split("\t").length === width);
+}
+
+function parsePlainTsv(text) {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.split("\t").map((cell) => cell.trim()))
+    .filter((row) => row.some((item) => item.length > 0));
 }
 
 function isQuotedTsvCell(text, startIdx) {
@@ -154,6 +170,9 @@ function isQuotedTsvCell(text, startIdx) {
 }
 
 function parseDelimited(text, delimiter) {
+  if (delimiter === "\t" && isPlainUniformTsv(text)) {
+    return parsePlainTsv(text);
+  }
   const rows = [];
   let row = [];
   let cell = "";
@@ -199,6 +218,9 @@ function parseDelimited(text, delimiter) {
       cell += ch;
     }
   }
+  if (inQuotes) {
+    throw new Error("Обнаружена незакрытая кавычка в таблице — проверьте формат CSV/TSV.");
+  }
   row.push(cell.trim());
   if (row.some((item) => item.length > 0)) rows.push(row);
   return rows;
@@ -226,6 +248,15 @@ export function parseTableText(rawText, existingUids = []) {
   let colMap;
   let dataRows;
   if (hasHeader) {
+    const seenCols = new Set();
+    for (let i = 0; i < firstNormalized.length; i += 1) {
+      const col = firstNormalized[i];
+      if (!col) continue;
+      if (seenCols.has(col)) {
+        throw new Error(`Повторяющийся заголовок колонки (${col}): «${grid[0][i]}». Уберите дублирующую колонку.`);
+      }
+      seenCols.add(col);
+    }
     colMap = firstNormalized;
     dataRows = grid.slice(1);
   } else {
@@ -241,7 +272,17 @@ export function parseTableText(rawText, existingUids = []) {
     dataRows = grid;
   }
 
+  // Заранее резервируем все явно указанные UID таблицы, чтобы автогенерируемый UID
+  // для строки с пустым UID не занял явный UID следующей строки.
   const usedUids = new Set(existingUids.filter(Boolean));
+  const uidColIndex = colMap.indexOf("uid");
+  if (uidColIndex >= 0) {
+    for (const raw of dataRows) {
+      const explicitUid = (raw[uidColIndex] || "").trim();
+      if (explicitUid) usedUids.add(explicitUid);
+    }
+  }
+
   const result = [];
   for (let idx = 0; idx < dataRows.length; idx += 1) {
     const raw = dataRows[idx];
@@ -254,8 +295,9 @@ export function parseTableText(rawText, existingUids = []) {
       }
     }
     if (!row.hanzi && !row.pinyin && !row.russian) continue;
-    const normKind = KIND_ALIASES[String(row.kind || "").trim().toLowerCase()];
-    row.kind = normKind || (row.kind ? row.kind.trim() : "word");
+    const rawKind = String(row.kind || "").trim();
+    const normKind = rawKind ? KIND_ALIASES[rawKind.toLowerCase()] : "word";
+    row.kind = normKind || rawKind || "word";
     if (!row.uid) {
       row.uid = slugifyUid(row.pinyin, result.length + 1, usedUids);
     } else {

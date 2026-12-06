@@ -90,14 +90,39 @@ def classify_audio_source(entry: dict[str, object]) -> str:
     return "Другой живой источник"
 
 
+def _load_manifest_dict(
+    manifest_path: Path,
+    *,
+    require_entries: bool = True,
+    validate_entries: bool = False,
+) -> tuple[dict[str, object], dict[str, dict[str, object]]]:
+    try:
+        loaded = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValidationError(f"Не удалось прочитать аудиоманифест {manifest_path}: {exc}") from exc
+    if not isinstance(loaded, dict):
+        raise ValidationError(f"Аудиоманифест {manifest_path} должен быть JSON-объектом")
+    if require_entries and "entries" not in loaded:
+        raise ValidationError(f"В аудиоманифесте {manifest_path} отсутствует обязательное поле 'entries'")
+    raw_entries = loaded.get("entries", {})
+    if not isinstance(raw_entries, dict):
+        raise ValidationError(f"Поле entries в аудиоманифесте {manifest_path} должно быть объектом")
+    if validate_entries:
+        for uid, item in raw_entries.items():
+            if not isinstance(item, dict):
+                raise ValidationError(f"Некорректная запись аудиоманифеста для {uid!r} (ожидается объект)")
+            fname = item.get("filename")
+            if not isinstance(fname, str) or not fname.strip():
+                raise ValidationError(f"В записи аудиоманифеста для {uid!r} отсутствует корректное поле filename")
+    return loaded, dict(raw_entries)
+
+
 def audio_status_report(records: list[CardRecord], output_dir: Path = AUDIO_DIR) -> str:
     """Build a human-readable coverage summary for cards.tsv vs manifest.json."""
     manifest_path = output_dir / "manifest.json"
     entries: dict[str, object] = {}
     if manifest_path.is_file():
-        loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict) and isinstance(loaded.get("entries"), dict):
-            entries = loaded["entries"]
+        _, entries = _load_manifest_dict(manifest_path, require_entries=False)
 
     counts: dict[str, int] = {}
     human = 0
@@ -156,7 +181,7 @@ def reusable_entry(
     force: bool = False,
     overwrite_human: bool = False,
 ) -> bool:
-    if not previous:
+    if not isinstance(previous, dict) or not previous:
         return False
     prev_pinyin = previous.get("pinyin")
     if previous.get("hanzi") != record.hanzi or not isinstance(prev_pinyin, str):
@@ -232,20 +257,15 @@ def generate_audio(
     output_dir: Path = AUDIO_DIR,
     force: bool = False,
     overwrite_human: bool = False,
+    *,
+    prune_missing: bool = False,
 ) -> dict[str, object]:
     output_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = output_dir / "manifest.json"
     existing_manifest: dict[str, object] = {}
     existing: dict[str, dict[str, object]] = {}
     if manifest_path.is_file():
-        loaded = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-        if not isinstance(loaded, dict):
-            raise ValidationError(f"Аудиоманифест {manifest_path} должен быть JSON-объектом")
-        existing_manifest = loaded
-        raw_entries = existing_manifest.get("entries", {})
-        if not isinstance(raw_entries, dict):
-            raise ValidationError(f"Поле entries в аудиоманифесте {manifest_path} должно быть объектом")
-        existing = dict(raw_entries)
+        existing_manifest, existing = _load_manifest_dict(manifest_path, require_entries=False)
 
     entries: dict[str, dict[str, object]] = {}
     persisted_entries: dict[str, dict[str, object]] = dict(existing)
@@ -258,7 +278,7 @@ def generate_audio(
             force=force,
             overwrite_human=overwrite_human,
         ):
-            assert previous is not None
+            assert isinstance(previous, dict)
             entries[record.uid] = previous
             continue
 
@@ -298,11 +318,12 @@ def generate_audio(
         )
         time.sleep(0.05)
 
+    final_entries = entries if prune_missing else persisted_entries
     used_azure = any(
         isinstance(item, dict) and item.get("provider") == "azure-speech"
-        for item in entries.values()
+        for item in final_entries.values()
     )
-    manifest = _build_manifest(existing_manifest, entries, used_azure=used_azure)
+    manifest = _build_manifest(existing_manifest, final_entries, used_azure=used_azure)
     _write_manifest_atomic(manifest_path, manifest)
     return manifest
 
@@ -312,12 +333,7 @@ def prune_orphan_audio(output_dir: Path = AUDIO_DIR, *, dry_run: bool = False) -
     manifest_path = output_dir / "manifest.json"
     if not manifest_path.is_file():
         raise ValidationError(f"Аудиоманифест не найден: {manifest_path}")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-    if not isinstance(manifest, dict):
-        raise ValidationError(f"Аудиоманифест {manifest_path} должен быть JSON-объектом")
-    raw_entries = manifest.get("entries", {})
-    if not isinstance(raw_entries, dict):
-        raise ValidationError(f"Поле entries в аудиоманифесте {manifest_path} должно быть объектом")
+    _, raw_entries = _load_manifest_dict(manifest_path, require_entries=True, validate_entries=True)
     referenced = {
         item.get("filename")
         for item in raw_entries.values()

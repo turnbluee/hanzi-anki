@@ -41,11 +41,14 @@ def is_cjk(char: str) -> bool:
     cp = ord(char)
     return (
         cp == 0x3007
-        or 0x2E80 <= cp <= 0x2FDF
+        or 0x2E80 <= cp <= 0x2E99
+        or 0x2E9B <= cp <= 0x2EF3
+        or 0x2F00 <= cp <= 0x2FD5
         or 0x3400 <= cp <= 0x4DBF
         or 0x4E00 <= cp <= 0x9FFF
         or 0xF900 <= cp <= 0xFAFF
-        or 0x20000 <= cp <= 0x2EBEF
+        or 0x20000 <= cp <= 0x2EE5F
+        or 0x2F800 <= cp <= 0x2FA1F
         or 0x30000 <= cp <= 0x323AF
     )
 
@@ -83,6 +86,7 @@ def read_cards(path: str | Path) -> list[CardRecord]:
             )
         records: list[CardRecord] = []
         seen: dict[str, int] = {}
+        seen_nfc: dict[str, tuple[str, int]] = {}
         try:
             for row in reader:
                 line = reader.line_num
@@ -97,6 +101,7 @@ def read_cards(path: str | Path) -> list[CardRecord]:
                         f"Строка {line}: недопустимый управляющий символ U+001F (разделитель полей Anki)"
                     )
                 uid = row["uid"].strip()
+                uid_nfc = unicodedata.normalize("NFC", uid)
                 hanzi = row["hanzi"].strip()
                 pinyin = row["pinyin"].strip()
                 russian = row["russian"].strip()
@@ -107,6 +112,11 @@ def read_cards(path: str | Path) -> list[CardRecord]:
                     errors.append("UID пуст")
                 elif uid in seen:
                     errors.append(f"UID {uid!r} дублируется (первая запись: строка {seen[uid]})")
+                elif uid_nfc in seen_nfc:
+                    prev_uid, prev_line = seen_nfc[uid_nfc]
+                    errors.append(
+                        f"UID {uid!r} конфликтует по Unicode NFC с {prev_uid!r} (строка {prev_line})"
+                    )
                 if not hanzi:
                     errors.append("Hanzi пуст")
                 if not russian:
@@ -121,9 +131,10 @@ def read_cards(path: str | Path) -> list[CardRecord]:
                 if errors:
                     raise ValidationError(f"Строка {line}: " + "; ".join(errors))
                 seen[uid] = line
+                seen_nfc[uid_nfc] = (uid, line)
                 records.append(CardRecord(uid, hanzi, pinyin, russian, accepted, notes, line))
-        except UnicodeDecodeError as exc:
-            raise ValidationError(f"Не удалось прочитать TSV {path} как UTF-8: {exc}") from exc
+        except (UnicodeDecodeError, csv.Error) as exc:
+            raise ValidationError(f"Не удалось прочитать TSV {path}: {exc}") from exc
     if not records:
         raise ValidationError("TSV не содержит записей (после строки 1)")
     return records

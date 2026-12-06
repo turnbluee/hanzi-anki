@@ -93,25 +93,29 @@ self.onmessage = async (event) => {
 
     if (action === "check") {
       await ensureFontSupport(Boolean(payload.font && payload.font.bytes));
-      const pyAudio = toPythonAudioMap(payload.audio);
-      const pyFont = toPythonFont(payload.font);
+      let pyAudio = null;
+      let pyFont = null;
       try {
+        pyAudio = toPythonAudioMap(payload.audio);
+        pyFont = toPythonFont(payload.font);
         const reportJson = bridge.check_project(payload.projectJson, pyAudio, pyFont);
         self.postMessage({ id, ok: true, result: JSON.parse(reportJson) });
       } finally {
-        if (pyAudio) pyAudio.destroy();
-        if (pyFont) pyFont.destroy();
+        destroyProxy(pyAudio);
+        destroyProxy(pyFont);
       }
       return;
     }
 
     if (action === "build") {
       await ensureFontSupport(Boolean(payload.font && payload.font.bytes));
-      const pyAudio = toPythonAudioMap(payload.audio);
-      const pyFont = toPythonFont(payload.font);
+      let pyAudio = null;
+      let pyFont = null;
       let pyTuple = null;
       let rawBytesProxy = null;
       try {
+        pyAudio = toPythonAudioMap(payload.audio);
+        pyFont = toPythonFont(payload.font);
         pyTuple = bridge.build_project(payload.projectJson, pyAudio, pyFont);
         const parts = pyTuple.toJs({ depth: 1 });
         rawBytesProxy = parts[1];
@@ -129,11 +133,13 @@ self.onmessage = async (event) => {
     }
 
     if (action === "exportZip") {
-      const pyAudio = toPythonAudioMap(payload.audio);
-      const pyFont = toPythonFont(payload.font);
+      let pyAudio = null;
+      let pyFont = null;
       let pyTuple = null;
       let rawBytesProxy = null;
       try {
+        pyAudio = toPythonAudioMap(payload.audio);
+        pyFont = toPythonFont(payload.font);
         pyTuple = bridge.export_project_zip(payload.projectJson, pyAudio, pyFont);
         const parts = pyTuple.toJs({ depth: 1 });
         rawBytesProxy = parts[1];

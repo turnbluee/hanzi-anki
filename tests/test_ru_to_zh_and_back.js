@@ -112,7 +112,7 @@ function createRuToZhEnv({ hanzi = "U盘", pinyin = "you1pan2", mobile = false, 
     window: win,
     Event,
     HanziWriter,
-    sessionStorage: { setItem: (k, v) => storage.set(k, v), getItem: k => storage.get(k) }
+    sessionStorage: { setItem: (k, v) => storage.set(k, v), getItem: k => storage.get(k), removeItem: k => storage.delete(k) }
   };
   vm.createContext(context);
   vm.runInContext(script, context);
@@ -306,7 +306,7 @@ function createRuToZhEnv({ hanzi = "U盘", pinyin = "you1pan2", mobile = false, 
     document,
     window: win,
     Event,
-    sessionStorage: { setItem: (k, v) => storage.set(k, v), getItem: k => storage.get(k) }
+    sessionStorage: { setItem: (k, v) => storage.set(k, v), getItem: k => storage.get(k), removeItem: k => storage.delete(k) }
   };
   vm.createContext(context);
   vm.runInContext(script, context);
@@ -468,7 +468,7 @@ function createRuToZhEnv({ hanzi = "U盘", pinyin = "you1pan2", mobile = false, 
     document,
     window: win,
     Event,
-    sessionStorage: { setItem: (k, v) => storage.set(k, v), getItem: k => storage.get(k) }
+    sessionStorage: { setItem: (k, v) => storage.set(k, v), getItem: k => storage.get(k), removeItem: k => storage.delete(k) }
   };
   vm.createContext(context);
   vm.runInContext(script, context);
@@ -813,6 +813,65 @@ function createRuToZhEnv({ hanzi = "U盘", pinyin = "you1pan2", mobile = false, 
   assert.equal(replayBtn.hidden, false);
   replayBtn.click();
   assert.equal(env.writers.at(-1).char, "你");
+}
+
+// 15. H7: createTrackedWriter removes leaked document mouseup/touchend listeners on writer cleanup.
+{
+  const env = createRuToZhEnv({ hanzi: "你", pinyin: "ni3", hanziData: { "你": { strokes: ["a"] } } });
+  const docListeners = new Map();
+  const origAdd = env.document.addEventListener.bind(env.document);
+  const origRemove = env.document.removeEventListener.bind(env.document);
+  env.document.addEventListener = (type, fn, opts) => {
+    if (!docListeners.has(type)) docListeners.set(type, new Set());
+    docListeners.get(type).add(fn);
+    return origAdd(type, fn, opts);
+  };
+  env.document.removeEventListener = (type, fn, opts) => {
+    if (docListeners.has(type)) docListeners.get(type).delete(fn);
+    return origRemove(type, fn, opts);
+  };
+  env.win.HanziWriter = {
+    create(square, char) {
+      const onUp = () => {};
+      env.document.addEventListener("mouseup", onUp);
+      env.document.addEventListener("touchend", onUp);
+      return { square, char, cancelQuiz() {}, quiz() {}, hideOutline() {}, showOutline() {} };
+    },
+  };
+  env.context.window.ChineseCards.initRuToZh();
+  assert.equal((docListeners.get("mouseup") || new Set()).size, 1);
+  assert.equal((docListeners.get("touchend") || new Set()).size, 1);
+  // Flip to another card or back side cleans up leaked listeners
+  env.nodes["answer-results"] = makeNode("div");
+  env.context.window.ChineseCards.initBack("ru-to-zh");
+  assert.equal((docListeners.get("mouseup") || new Set()).size, 0);
+  assert.equal((docListeners.get("touchend") || new Set()).size, 0);
+}
+
+// 16. M19: sessionStorage quota failure on new attempt does not return stale previous attempt on back side.
+{
+  const env = createRuToZhEnv({ hanzi: "你", pinyin: "ni3", hanziData: { "你": { strokes: ["a"] } } });
+  const key = "chinese-ru::" + env.nodes["field-uid"].textContent + "::ru-to-zh";
+  env.storage.set(key, JSON.stringify({
+    direction: "ru-to-zh",
+    checked: true,
+    pinyinOk: true,
+    writingOk: true,
+    pinyinInput: "ni3",
+  }));
+  // Simulate QuotaExceededError on setItem while removeItem still works.
+  env.context.sessionStorage.setItem = () => {
+    throw new Error("QuotaExceededError");
+  };
+  env.nodes["pinyin-input"].value = "wo3";
+  env.nodes["check-answer"].click();
+  // Flip to back side: must see the NEW failed attempt ("wo3"), NOT the stale cached "ni3"!
+  const resultsNode = makeNode("div");
+  env.nodes["answer-results"] = resultsNode;
+  env.context.window.ChineseCards.initBack("ru-to-zh");
+  assert.ok(env.win.chineseCardsMemoryState[key]);
+  assert.equal(JSON.parse(env.win.chineseCardsMemoryState[key]).pinyinOk, false);
+  assert.equal(env.storage.has(key), false);
 }
 
 console.log("card.js: ru-to-zh handwriting, hint, stroke hint, dark mode, race guards, draft check, back replay, audio F8 passed");

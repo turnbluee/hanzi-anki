@@ -16,6 +16,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import urllib.parse
 import zipfile
 from pathlib import Path
 
@@ -140,7 +141,7 @@ def _extract_note_audio_record(
         if idx < len(parts):
             match = AUDIO_SRC_RE.search(parts[idx])
             if match:
-                filename = html.unescape(match.group(1))
+                filename = urllib.parse.unquote(html.unescape(match.group(1)))
                 break
     if not uid or not filename:
         return None

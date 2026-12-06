@@ -218,7 +218,7 @@
     <form method="dialog" class="modal-body">
       <div class="modal-header">
         <h3>Вставить таблицу из Excel / Google Sheets</h3>
-        <button class="btn btn-icon" value="cancel" type="submit" aria-label="Закрыть">✕</button>
+        <button class="btn btn-icon" value="cancel" type="submit" formnovalidate aria-label="Закрыть">✕</button>
       </div>
       <p class="panel-note">
         Скопируйте строки из Excel, Google Таблиц или TSV-файла и вставьте ниже.
@@ -232,7 +232,7 @@
         </label>
       </div>
       <div class="modal-actions">
-        <button class="btn btn-secondary" value="cancel" type="submit">Отмена</button>
+        <button class="btn btn-secondary" value="cancel" type="submit" formnovalidate>Отмена</button>
         <button id="btn-paste-apply" class="btn btn-primary" value="apply" type="button">Импортировать строки</button>
       </div>
     </form>
@@ -243,7 +243,7 @@
     <form method="dialog" class="modal-body">
       <div class="modal-header">
         <h3>Загрузить MP3 по ссылке</h3>
-        <button class="btn btn-icon" value="cancel" type="submit" aria-label="Закрыть">✕</button>
+        <button class="btn btn-icon" value="cancel" type="submit" formnovalidate aria-label="Закрыть">✕</button>
       </div>
       <p class="panel-note">
         Вставьте прямую ссылку на <code>.mp3</code>. Файл скачается и вошьётся внутрь колоды — в Anki звук будет работать полностью офлайн.
@@ -254,7 +254,7 @@
       </label>
       <div id="audio-url-error" class="inline-error" hidden></div>
       <div class="modal-actions">
-        <button class="btn btn-secondary" value="cancel" type="submit">Отмена</button>
+        <button class="btn btn-secondary" value="cancel" type="submit" formnovalidate>Отмена</button>
         <button id="btn-audio-url-fetch" class="btn btn-primary" type="button">Загрузить MP3</button>
       </div>
     </form>

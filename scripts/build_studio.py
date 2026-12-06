@@ -121,6 +121,25 @@ def _prepare_builtin_kaiti(output_dir: Path, source_font: Path | None = None) ->
     return target
 
 
+def _validate_safe_output_dir(output_dir: Path, studio_src: Path) -> None:
+    resolved = output_dir.resolve()
+    root_resolved = ROOT.resolve()
+    studio_resolved = studio_src.resolve()
+    if resolved in (root_resolved, studio_resolved, *root_resolved.parents, *studio_resolved.parents):
+        raise RuntimeError(
+            f"Отказ от записи в защищённый каталог {resolved}: укажите отдельный каталог сборки (например site/)."
+        )
+    if resolved.exists():
+        if not resolved.is_dir():
+            raise RuntimeError(f"Путь вывода уже существует и не является каталогом: {resolved}")
+        existing_items = list(resolved.iterdir())
+        if existing_items and not (resolved / "app-config.json").is_file():
+            raise RuntimeError(
+                f"Каталог {resolved} не пуст и не похож на предыдущую сборку Studio (нет app-config.json). "
+                "Чтобы не удалить чужие файлы, укажите пустой каталог или очистите его вручную."
+            )
+
+
 def build_studio(
     output_dir: Path,
     *,
@@ -131,41 +150,56 @@ def build_studio(
     studio_src = ROOT / "studio"
     if not studio_src.is_dir():
         raise RuntimeError(f"Не найдена папка студии: {studio_src}")
+    _validate_safe_output_dir(output_dir, studio_src)
 
-    if output_dir.exists():
-        shutil.rmtree(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = Path(tempfile.mkdtemp(dir=output_dir.parent, prefix=f".{output_dir.name}-build-"))
+    backup_dir: Path | None = None
+    try:
+        for item in sorted(studio_src.iterdir()):
+            if item.is_file():
+                shutil.copy2(item, staging_dir / item.name)
 
-    for item in sorted(studio_src.iterdir()):
-        if item.is_file():
-            shutil.copy2(item, output_dir / item.name)
+        wheel = _build_wheel(staging_dir / "wheels")
+        pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        version = str(pyproject["project"]["version"])
 
-    wheel = _build_wheel(output_dir / "wheels")
-    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    version = str(pyproject["project"]["version"])
+        builtin_kaiti_path: str | None = None
+        if fetch_kaiti or kaiti_source is not None:
+            kaiti_file = _prepare_builtin_kaiti(staging_dir, source_font=kaiti_source)
+            builtin_kaiti_path = f"fonts/{kaiti_file.name}"
+            print(
+                f"Подготовлен встроенный KaiTi: {kaiti_file.name} "
+                f"({kaiti_file.stat().st_size / 1_048_576:.2f} МБ)"
+            )
 
-    builtin_kaiti_path: str | None = None
-    if fetch_kaiti or kaiti_source is not None:
-        kaiti_file = _prepare_builtin_kaiti(output_dir, source_font=kaiti_source)
-        builtin_kaiti_path = f"fonts/{kaiti_file.name}"
-        print(
-            f"Подготовлен встроенный KaiTi: {kaiti_file.name} "
-            f"({kaiti_file.stat().st_size / 1_048_576:.2f} МБ)"
+        config = {
+            "version": version,
+            "wheelPath": f"wheels/{wheel.name}",
+            "pyodideIndexURL": PYODIDE_INDEX_URL,
+            "builtinKaitiPath": builtin_kaiti_path,
+            "builtinKaitiLabel": "KaiTi (LXGW WenKai Lite)",
+        }
+        (staging_dir / "app-config.json").write_text(
+            json.dumps(config, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
         )
+        (staging_dir / ".nojekyll").write_text("", encoding="utf-8")
 
-    config = {
-        "version": version,
-        "wheelPath": f"wheels/{wheel.name}",
-        "pyodideIndexURL": PYODIDE_INDEX_URL,
-        "builtinKaitiPath": builtin_kaiti_path,
-        "builtinKaitiLabel": "KaiTi (LXGW WenKai Lite)",
-    }
-    (output_dir / "app-config.json").write_text(
-        json.dumps(config, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    (output_dir / ".nojekyll").write_text("", encoding="utf-8")
-    return output_dir
+        if output_dir.exists():
+            backup_dir = Path(tempfile.mkdtemp(dir=output_dir.parent, prefix=f".{output_dir.name}-prev-"))
+            backup_dir.rmdir()
+            output_dir.rename(backup_dir)
+        staging_dir.rename(output_dir)
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir)
+        return output_dir
+    except BaseException:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        if backup_dir is not None and backup_dir.exists() and not output_dir.exists():
+            backup_dir.rename(output_dir)
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:

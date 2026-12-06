@@ -353,6 +353,12 @@ textarea:focus {
   font-weight: 500;
 }
 
+.font-pill.font-pill-warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border: 1px solid var(--warn);
+}
+
 .handwriting-hint {
   margin-top: 10px;
 }
@@ -646,6 +652,13 @@ html[data-theme="dark"] .btn-primary {
   background: var(--surface-alt);
   border: 1px solid var(--border);
   font-size: 12px;
+}
+
+.audio-chip.audio-chip-missing {
+  background: var(--warn-bg);
+  border-color: var(--warn);
+  color: var(--warn);
+  max-width: 170px;
 }
 
 .audio-name {

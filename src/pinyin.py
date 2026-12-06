@@ -10,6 +10,8 @@ TONE_MARKED = frozenset(
     "ĀÁǍÀĒÉĚÈĪÍǏÌŌÓǑÒŪÚǓÙǕǗǙǛ"
 )
 _CURLY_APOSTROPHES = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "＇": "'"})
+# Явный набор пробельных символов, совпадающий с JS RegExp \s (без U+0085/U+001C/U+001F, с U+FEFF).
+_PINYIN_WHITESPACE = re.compile(r"[ \t\r\n\f\v\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+")
 _ERHUA_SUFFIX = r"(?:r(?=$|'|[^aeiouv0-4]))"
 _VALID_PINYIN = re.compile(rf"[a-zv]+[0-4]{_ERHUA_SUFFIX}?(?:'?[a-zv]+[0-4]{_ERHUA_SUFFIX}?)*")
 _SYLLABLE_TOKEN = re.compile(rf"([a-zv]+)([0-4])({_ERHUA_SUFFIX})?")
@@ -67,17 +69,19 @@ def contains_tone_marks(value: str) -> bool:
     return any(char in "\u0304\u0301\u030c\u0300" for char in decomposed)
 
 
-def normalize_pinyin(value: str) -> str:
-    """Normalize accepted user spelling without inventing tone numbers."""
+def _normalize_preserving_spaces(value: str) -> str:
     composed = unicodedata.normalize("NFC", value)
-    return "".join(
-        composed.strip()
-        .lower()
+    return (
+        composed.lower()
         .translate(_CURLY_APOSTROPHES)
         .replace("u:", "v")
         .replace("ü", "v")
-        .split()
     )
+
+
+def normalize_pinyin(value: str) -> str:
+    """Normalize accepted user spelling without inventing tone numbers."""
+    return _PINYIN_WHITESPACE.sub("", _normalize_preserving_spaces(value))
 
 
 def canonicalize_erhua(value: str) -> str:
@@ -86,8 +90,9 @@ def canonicalize_erhua(value: str) -> str:
 
 
 def canonical_pinyin_key(value: str) -> str:
-    """Ключ сравнения пиньиня (с учётом эквивалентности zhe4r и zher4 и без апострофов)."""
-    return canonicalize_erhua(normalize_pinyin(value)).replace("'", "")
+    """Ключ сравнения пиньиня (с учётом эквивалентности zhe4r и zher4, границ пробелов и без апострофов)."""
+    with_erhua = canonicalize_erhua(_normalize_preserving_spaces(value))
+    return _PINYIN_WHITESPACE.sub("", with_erhua).replace("'", "")
 
 
 def _is_valid_syllable(syllable: str, has_trailing_r: bool) -> bool:
@@ -134,13 +139,16 @@ def pinyin_matches(user_value: str, expected: str) -> tuple[bool, str | None]:
     """Compare user input and return a specific format error when useful."""
     if contains_tone_marks(user_value):
         return False, "Требуется pinyin с номерами тонов, без диакритики."
-    normalized = normalize_pinyin(user_value)
+    spaced = _normalize_preserving_spaces(user_value)
+    normalized = _PINYIN_WHITESPACE.sub("", spaced)
     if "5" in normalized:
         return False, "Тон 5 запрещён: нейтральный тон обозначается 0."
-    if not _VALID_PINYIN.fullmatch(normalized):
+    # Канонизируем эризацию до склейки пробелов, чтобы 'zhe4r an1' не превращалось в 'zhe4ran1'.
+    normalized_erhua = _PINYIN_WHITESPACE.sub("", canonicalize_erhua(spaced))
+    if not _VALID_PINYIN.fullmatch(normalized_erhua):
         return False, "Каждый слог должен содержать номер тона 0–4."
-    actual_clean = canonicalize_erhua(normalized).replace("'", "")
-    expected_clean = canonicalize_erhua(normalize_pinyin(expected)).replace("'", "")
+    actual_clean = normalized_erhua.replace("'", "")
+    expected_clean = canonical_pinyin_key(expected)
     if actual_clean == expected_clean:
         return True, None
     if _syllables_without_tones(actual_clean) == _syllables_without_tones(expected_clean):

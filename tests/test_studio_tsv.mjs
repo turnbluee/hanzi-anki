@@ -90,4 +90,38 @@ const parsedCsvSemi = parseTableText(csvSemicolon);
 assert.equal(parsedCsvSemi[0].hanzi, "茶");
 assert.equal(parsedCsvSemi[0].russian, "чай, заварка, лист, напиток");
 
+// 10. H3: равномерный TSV с сырыми кавычками (как из serializeRowsToTsv / cards.tsv) без потерь
+const quotedRows = [
+  { uid: "q1", hanzi: "茶", pinyin: "cha2", russian: '"раз', notes: 'сказал "привет"', kind: "word" },
+  { uid: "q2", hanzi: "水", pinyin: "shui3", russian: 'вода "', notes: '"', kind: "word" },
+];
+const serializedQuoted = serializeRowsToTsv(quotedRows);
+const reparsedQuoted = parseTableText(serializedQuoted);
+assert.equal(reparsedQuoted.length, 2);
+assert.equal(reparsedQuoted[0].russian, '"раз');
+assert.equal(reparsedQuoted[0].notes, 'сказал "привет"');
+assert.equal(reparsedQuoted[1].russian, 'вода "');
+assert.equal(reparsedQuoted[1].notes, '"');
+
+// 11. M4: таб внутри кавычек в CSV не переключает разделитель на TSV; незакрытая кавычка и дубли заголовков бросают ошибку
+const csvWithTab = 'Иероглиф,Pinyin,Перевод\n茶,cha2,"чай\tнапиток"';
+const parsedCsvTab = parseTableText(csvWithTab);
+assert.equal(parsedCsvTab.length, 1);
+assert.equal(parsedCsvTab[0].hanzi, "茶");
+assert.equal(parsedCsvTab[0].russian, "чай\tнапиток");
+
+assert.throws(() => parseTableText('Иероглиф,Pinyin,Перевод\n茶,cha2,"незакрыто'), /кавыч/i);
+assert.throws(() => parseTableText("Иероглиф\tHanzi\tPinyin\tПеревод\n茶\t茶\tcha2\tчай"), /Повторяющийся заголовок колонки/);
+
+// 12. M5: автогенерируемый UID не крадёт явный UID из следующей строки
+const explicitOrder = "UID\tИероглиф\tPinyin\tПеревод\n\t茶\tcha2\tчай\ncha2\t察\tcha2\tпроверять";
+const parsedOrder = parseTableText(explicitOrder);
+assert.equal(parsedOrder[0].uid, "cha2-2");
+assert.equal(parsedOrder[1].uid, "cha2");
+
+// 13. L2: kind="constructor" не превращается в [Function: Object]
+const protoKind = "Иероглиф\tPinyin\tПеревод\tТип\n茶\tcha2\tчай\tconstructor";
+const parsedProto = parseTableText(protoKind);
+assert.equal(parsedProto[0].kind, "constructor");
+
 console.log("studio/tsv.js: Excel/TSV/CSV parsing, RU headers, UID generation and round-trip passed");

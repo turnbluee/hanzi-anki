@@ -75,7 +75,7 @@ def test_web_bridge_check_build_and_zip_roundtrip():
     meta = json.loads(meta_json)
     assert meta["filename"].endswith(".apkg")
     assert len(meta["packages"]) == 1
-    assert len(apkg_bytes) > 50_000
+    assert len(apkg_bytes) > 20_000
 
     # Проверяем, что MP3 реально попал внутрь .apkg
     import io

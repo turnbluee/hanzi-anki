@@ -65,8 +65,12 @@ def load_config(config_path: Path = CONFIG_PATH) -> AzureSpeechConfig:
         raise RuntimeError(f"Не удалось прочитать {config_path}: {exc}") from exc
     if not isinstance(data, dict):
         data = {}
-    key = str(data.get("key", "")).strip()
-    region = str(data.get("region", "")).strip()
+    raw_key = data.get("key")
+    raw_region = data.get("region")
+    if not isinstance(raw_key, str) or not isinstance(raw_region, str):
+        raise RuntimeError(f"В {config_path} поля key и region должны быть строками")  # noqa: TRY004
+    key = raw_key.strip()
+    region = raw_region.strip()
     if not key or not region:
         raise RuntimeError(f"В {config_path} отсутствуют key или region")
     return AzureSpeechConfig(key=key, region=validate_region(region))

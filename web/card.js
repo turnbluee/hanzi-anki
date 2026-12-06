@@ -17,7 +17,7 @@
     m: ["m", "m\u0304", "ḿ", "m\u030c", "m\u0300"],
     n: ["n", "n\u0304", "ń", "ň", "ǹ"]
   };
-  var CJK_PATTERN = /[\u3007\u2e80-\u2fdf\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|[\u{20000}-\u{2ebef}]|[\u{30000}-\u{323af}]/u;
+  var CJK_PATTERN = /[\u3007\u2e80-\u2e99\u2e9b-\u2ef3\u2f00-\u2fd5\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|[\u{20000}-\u{2ee5f}]|[\u{2f800}-\u{2fa1f}]|[\u{30000}-\u{323af}]/u;
   // 1.0 is Hanzi Writer's default. 1.5 tolerates imprecise phone input
   // while still checking stroke order and direction.
   var HANDWRITING_LENIENCY = 1.5;
@@ -81,8 +81,11 @@
   function keyInLayout(event, layout) {
     if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
         event.ctrlKey || event.metaKey || event.altKey || !event.key || event.key.length !== 1) return null;
-    // Не подменяем уже латинские буквы на не-QWERTY раскладках (QWERTZ, AZERTY, Dvorak, Colemak).
-    if (layout === "en" && /^[a-z]$/i.test(event.key)) return event.key;
+    // Не подменяем уже допустимые символы pinyin на не-QWERTY раскладках (QWERTZ, AZERTY, Dvorak, Colemak).
+    if (layout === "en") {
+      if (/^[üÜ]$/.test(event.key)) return null;
+      if (/^[a-zA-Z0-9':]$/.test(event.key)) return event.key;
+    }
     var index = KEYBOARD_CODES.indexOf(event.code);
     var capsLock = event.getModifierState && event.getModifierState("CapsLock");
     if (index < 0) {
@@ -144,13 +147,16 @@
     else node.textContent = "";
   }
 
-  function normalizePinyin(value) {
+  function normalizePinyinPreservingSpaces(value) {
     var normalized = typeof value.normalize === "function" ? value.normalize("NFC") : value;
-    return normalized.trim().toLowerCase()
+    return normalized.toLowerCase()
       .replace(/[’‘ʼ＇]/g, "'")
       .replace(/u:/g, "v")
-      .replace(/ü/g, "v")
-      .replace(/\s+/g, "");
+      .replace(/ü/g, "v");
+  }
+
+  function normalizePinyin(value) {
+    return normalizePinyinPreservingSpaces(value).replace(/\s+/g, "");
   }
 
   function markSyllable(syllable, tone) {
@@ -242,14 +248,17 @@
     if (TONE_MARKS.test(decomposed)) {
       return { ok: false, message: "Неправильно — требуется pinyin с номерами тонов, без диакритики." };
     }
-    var normalized = normalizePinyin(value);
+    var spaced = normalizePinyinPreservingSpaces(value);
+    var normalized = spaced.replace(/\s+/g, "");
     if (normalized.indexOf("5") !== -1) {
       return { ok: false, message: "Неправильно — тон 5 запрещён, нейтральный тон обозначается 0." };
     }
-    if (!PINYIN_PATTERN.test(normalized)) {
+    // Канонизируем эризацию до удаления пробелов, чтобы 'zhe4r an1' не слилось в 'zhe4ran1'.
+    var normalizedErhua = canonicalizeErhua(spaced).replace(/\s+/g, "");
+    if (!PINYIN_PATTERN.test(normalizedErhua)) {
       return { ok: false, message: "Неправильно — каждый слог должен содержать номер тона 0–4." };
     }
-    var actualClean = canonicalizeErhua(normalized).replace(/'/g, "");
+    var actualClean = normalizedErhua.replace(/'/g, "");
     var candidates = [expected];
     if (accepted) {
       accepted.split("|").forEach(function (item) {
@@ -257,7 +266,7 @@
       });
     }
     var expectedList = candidates.map(function (item) {
-      return canonicalizeErhua(normalizePinyin(item || "")).replace(/'/g, "");
+      return canonicalizeErhua(normalizePinyinPreservingSpaces(item || "")).replace(/\s+/g, "").replace(/'/g, "");
     }).filter(Boolean);
     if (expectedList.indexOf(actualClean) !== -1) {
       return { ok: true, message: "Правильно" };
@@ -312,12 +321,34 @@
     return "hc::" + JSON.stringify([courseId, uid, direction]);
   }
 
+  function getMemoryStore() {
+    if (!window.chineseCardsMemoryState) window.chineseCardsMemoryState = {};
+    return window.chineseCardsMemoryState;
+  }
+
   function saveState(key, state) {
-    try { sessionStorage.setItem(key, JSON.stringify(state)); } catch (_) { /* storage can be disabled */ }
+    var serialized = JSON.stringify(state);
+    getMemoryStore()[key] = serialized;
+    try {
+      if (typeof sessionStorage !== "undefined") {
+        if (typeof sessionStorage.removeItem === "function") sessionStorage.removeItem(key);
+        sessionStorage.setItem(key, serialized);
+      }
+    } catch (_) { /* storage can be disabled or full; memory store remains authoritative */ }
   }
 
   function loadState(key) {
-    try { return JSON.parse(sessionStorage.getItem(key) || "null"); } catch (_) { return null; }
+    var mem = getMemoryStore();
+    if (Object.prototype.hasOwnProperty.call(mem, key)) {
+      try { return JSON.parse(mem[key] || "null"); } catch (_) { return null; }
+    }
+    try {
+      return typeof sessionStorage !== "undefined"
+        ? JSON.parse(sessionStorage.getItem(key) || "null")
+        : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   function nextSessionId() {
@@ -517,12 +548,44 @@
     }
   }
 
+  function createTrackedWriter(writerLib, square, char, options) {
+    var tracked = [];
+    var origAdd = document && typeof document.addEventListener === "function"
+      ? document.addEventListener
+      : null;
+    if (origAdd) {
+      document.addEventListener = function (type, listener, opts) {
+        if (type === "mouseup" || type === "touchend") {
+          tracked.push({ type: type, listener: listener, opts: opts });
+        }
+        return origAdd.apply(document, arguments);
+      };
+    }
+    try {
+      var writer = writerLib.create(square, char, options);
+      writer.chineseCardsDocListeners = tracked;
+      return writer;
+    } finally {
+      if (origAdd) document.addEventListener = origAdd;
+    }
+  }
+
   function cleanupActiveWriters() {
     var active = window.chineseCardsActiveWriters;
     if (Array.isArray(active)) {
       active.forEach(function (writer) {
         try { writer.pauseAnimation(); } catch (_) { /* ignore */ }
         try { writer.cancelQuiz(); } catch (_) { /* ignore */ }
+        if (
+          Array.isArray(writer.chineseCardsDocListeners) &&
+          document &&
+          typeof document.removeEventListener === "function"
+        ) {
+          writer.chineseCardsDocListeners.forEach(function (item) {
+            try { document.removeEventListener(item.type, item.listener, item.opts); } catch (_) { /* ignore */ }
+          });
+          writer.chineseCardsDocListeners = [];
+        }
       });
     }
     window.chineseCardsActiveWriters = [];
@@ -783,7 +846,7 @@
         nextStroke[index] = 0;
         var size = square.clientWidth || 160;
         lastSizes.push(size);
-        var writer = writerLib.create(square, char, {
+        var writer = createTrackedWriter(writerLib, square, char, {
           width: size,
           height: size,
           padding: 8,
@@ -1171,7 +1234,7 @@
         square.setAttribute("aria-label", "Анимация черт: " + char);
         square.title = "Нажмите, чтобы повторить анимацию";
         host.appendChild(square);
-        var writer = writerLib.create(square, char, {
+        var writer = createTrackedWriter(writerLib, square, char, {
           width: 112,
           height: 112,
           padding: 6,

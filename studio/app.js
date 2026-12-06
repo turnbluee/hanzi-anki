@@ -42,6 +42,7 @@ function defaultState() {
     audio_manifest: "",
     strict: false,
     use_kaiti: false,
+    custom_font_name: "",
     rows: createStarterRows(),
   };
 }
@@ -103,18 +104,22 @@ function loadDraftState() {
       audio_manifest: typeof parsed.audio_manifest === "string" ? parsed.audio_manifest : "",
       strict: Boolean(parsed.strict),
       use_kaiti: Boolean(parsed.use_kaiti),
-      rows: rows.length ? rows : fallback.rows,
+      custom_font_name: typeof parsed.custom_font_name === "string" ? parsed.custom_font_name : "",
+      rows: parsed.rows.length === 0 ? [] : (rows.length ? rows : fallback.rows),
     };
   } catch {
     return fallback;
   }
 }
 
+const MAX_AUDIO_BYTES = 10 * 1024 * 1024;
 const state = loadDraftState();
 // Хранение бинарных файлов в памяти текущей сессии:
 const audioStore = new Map(); // key (например "audio/ni.mp3") -> Uint8Array
 const audioObjectUrls = new Map(); // key -> blob URL для предпрослушивания
+const audioOpSeq = new WeakMap(); // row -> счётчик операций для защиты от гонок
 let fontStore = null; // { name: string, bytes: Uint8Array } | null
+let fontOpSeq = 0;
 let builtinKaitiConfig = { path: null, label: "KaiTi" };
 let builtinKaitiCache = null; // { name: string, bytes: Uint8Array } | null
 let lastDiagnostics = { errorLines: new Set(), warnLines: new Set(), errorUids: new Set(), warnUids: new Set() };
@@ -124,6 +129,9 @@ let isFetchingAudioUrl = false;
 let engineReady = false;
 let busy = false;
 let saveDraftTimer = null;
+let draftDirty = false;
+let quotaWarned = false;
+let projectRevision = 0;
 
 // DOM-элементы
 const el = {
@@ -205,19 +213,55 @@ el.btnTheme.addEventListener("click", () => {
   applyTheme(next);
 });
 
+function nextRowAudioSeq(row) {
+  const next = (audioOpSeq.get(row) || 0) + 1;
+  audioOpSeq.set(row, next);
+  return next;
+}
+
+function isRowAudioSeqCurrent(row, seq) {
+  return audioOpSeq.get(row) === seq;
+}
+
+function renderSimpleWarn(message) {
+  el.reportBox.hidden = false;
+  el.reportBox.className = "report-box report-warn";
+  const p = document.createElement("p");
+  p.className = "report-title";
+  p.textContent = message;
+  el.reportBox.replaceChildren(p);
+}
+
+function markProjectChanged({ clearReport = false } = {}) {
+  projectRevision += 1;
+  draftDirty = true;
+  if (clearReport) {
+    clearDiagnostics();
+  }
+}
+
 function flushDraft() {
   if (saveDraftTimer !== null) {
     clearTimeout(saveDraftTimer);
     saveDraftTimer = null;
   }
+  if (!draftDirty) return;
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    draftDirty = false;
+    quotaWarned = false;
   } catch {
-    // ignore quota errors
+    if (!quotaWarned) {
+      quotaWarned = true;
+      renderSimpleWarn(
+        "Не удалось сохранить авточерновик в браузере (превышен лимит localStorage). Сохраните проект кнопкой «Сохранить проект .zip»."
+      );
+    }
   }
 }
 
 function saveDraft(immediate = false) {
+  draftDirty = true;
   if (immediate) {
     flushDraft();
     return;
@@ -287,10 +331,17 @@ function syncSettingsToDom() {
     el.kaitiCheckboxLabel.textContent = "Использовать KaiTi";
   }
   if (fontStore) {
+    el.fontLabel.className = "font-pill";
     el.fontLabel.textContent = `Свой шрифт: ${fontStore.name} (${Math.round(fontStore.bytes.byteLength / 1024)} КБ)`;
     el.fontLabel.hidden = false;
     el.btnClearFont.hidden = false;
+  } else if (state.custom_font_name && !state.use_kaiti) {
+    el.fontLabel.className = "font-pill font-pill-warn";
+    el.fontLabel.textContent = `Шрифт не прикреплён после перезагрузки: ${state.custom_font_name} — выберите заново`;
+    el.fontLabel.hidden = false;
+    el.btnClearFont.hidden = false;
   } else {
+    el.fontLabel.className = "font-pill";
     el.fontLabel.textContent = "";
     el.fontLabel.hidden = true;
     el.btnClearFont.hidden = true;
@@ -398,6 +449,8 @@ function renderTable() {
       input.setAttribute("aria-label", `${ariaLabel} (строка ${index + 1})`);
       input.addEventListener("input", () => {
         row[field] = input.value;
+        tr.classList.remove("row-error", "row-warning");
+        markProjectChanged();
         saveDraft();
       });
       td.appendChild(input);
@@ -416,6 +469,7 @@ function renderTable() {
     const audioWrap = document.createElement("div");
     audioWrap.className = "audio-cell";
     const hasAudio = Boolean(row.audio && audioStore.has(row.audio));
+    const hasMissingAudio = Boolean(row.audio && !audioStore.has(row.audio));
     if (hasAudio) {
       const chip = document.createElement("span");
       chip.className = "audio-chip";
@@ -439,14 +493,42 @@ function renderTable() {
       delBtn.title = "Убрать аудио";
       delBtn.setAttribute("aria-label", `Убрать аудио строки ${index + 1}`);
       delBtn.addEventListener("click", () => {
+        nextRowAudioSeq(row);
         row.audio = "";
         pruneUnusedAudio();
+        markProjectChanged();
         saveDraft(true);
         renderTable();
       });
       chip.append(playBtn, nameSpan, delBtn);
       audioWrap.appendChild(chip);
     } else {
+      if (hasMissingAudio) {
+        const warnChip = document.createElement("span");
+        warnChip.className = "audio-chip audio-chip-missing";
+        warnChip.title = `Файл ${row.audio} не прикреплён в этой сессии (после перезагрузки страницы или импорта TSV). Прикрепите MP3 заново или нажмите ×.`;
+
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "audio-name";
+        nameSpan.textContent = `⚠ ${row.audio.replace(/^audio\//, "")}`;
+
+        const clearMissingBtn = document.createElement("button");
+        clearMissingBtn.type = "button";
+        clearMissingBtn.className = "icon-mini";
+        clearMissingBtn.textContent = "×";
+        clearMissingBtn.title = "Убрать ссылку на неприкреплённое аудио";
+        clearMissingBtn.setAttribute("aria-label", `Убрать ссылку на аудио строки ${index + 1}`);
+        clearMissingBtn.addEventListener("click", () => {
+          nextRowAudioSeq(row);
+          row.audio = "";
+          markProjectChanged();
+          saveDraft(true);
+          renderTable();
+        });
+        warnChip.append(nameSpan, clearMissingBtn);
+        audioWrap.appendChild(warnChip);
+      }
+
       const pickBtn = document.createElement("button");
       pickBtn.type = "button";
       pickBtn.className = "btn btn-secondary btn-sm";
@@ -490,15 +572,22 @@ function renderTable() {
     const selectKind = document.createElement("select");
     selectKind.className = "input-kind";
     selectKind.setAttribute("aria-label", `Тип карточки (строка ${index + 1})`);
-    for (const [val, label] of [["word", "слово"], ["radical", "ключ"]]) {
+    const currentKind = row.kind || "word";
+    const kindOptions = [["word", "слово"], ["radical", "ключ"]];
+    if (currentKind !== "word" && currentKind !== "radical") {
+      kindOptions.push([currentKind, `${currentKind} (неизвестный)`]);
+    }
+    for (const [val, label] of kindOptions) {
       const opt = document.createElement("option");
       opt.value = val;
       opt.textContent = label;
-      if ((row.kind || "word") === val) opt.selected = true;
+      if (currentKind === val) opt.selected = true;
       selectKind.appendChild(opt);
     }
     selectKind.addEventListener("change", () => {
       row.kind = selectKind.value;
+      tr.classList.remove("row-error", "row-warning");
+      markProjectChanged();
       saveDraft(true);
     });
     tdKind.appendChild(selectKind);
@@ -523,7 +612,7 @@ function renderTable() {
       const used = new Set(state.rows.map((r) => r.uid).filter(Boolean));
       const copy = { ...row, uid: slugifyUid(row.pinyin || row.uid, state.rows.length + 1, used) };
       state.rows.splice(index + 1, 0, copy);
-      clearDiagnostics();
+      markProjectChanged({ clearReport: true });
       saveDraft(true);
       renderTable();
     });
@@ -535,9 +624,11 @@ function renderTable() {
     delRowBtn.title = "Удалить строку";
     delRowBtn.setAttribute("aria-label", `Удалить строку ${index + 1}`);
     delRowBtn.addEventListener("click", () => {
+      nextRowAudioSeq(row);
+      if (activeAudioRow === row) activeAudioRow = null;
       state.rows.splice(index, 1);
       pruneUnusedAudio();
-      clearDiagnostics();
+      markProjectChanged({ clearReport: true });
       saveDraft(true);
       renderTable();
     });
@@ -576,11 +667,11 @@ function downloadBlob(buffer, filename, mime = "application/octet-stream") {
 
 function focusRowByDiag(diag) {
   let targetIdx = -1;
-  if (diag.uid) {
-    targetIdx = state.rows.findIndex((r) => r.uid === diag.uid);
-  }
-  if (targetIdx < 0 && typeof diag.line === "number" && diag.line >= 2) {
+  if (typeof diag.line === "number" && diag.line >= 2 && diag.line - 2 < state.rows.length) {
     targetIdx = diag.line - 2;
+  }
+  if (targetIdx < 0 && diag.uid) {
+    targetIdx = state.rows.findIndex((r) => r.uid === diag.uid);
   }
   if (targetIdx < 0) return;
   const tr = el.cardsTbody.querySelector(`tr[data-row-index="${targetIdx}"]`);
@@ -600,12 +691,18 @@ function renderReport(report, extraSuccessText = "") {
   };
 
   for (const item of report.errors || []) {
-    if (item.line) lastDiagnostics.errorLines.add(item.line);
-    if (item.uid) lastDiagnostics.errorUids.add(item.uid);
+    if (typeof item.line === "number" && item.line >= 2) {
+      lastDiagnostics.errorLines.add(item.line);
+    } else if (item.uid) {
+      lastDiagnostics.errorUids.add(item.uid);
+    }
   }
   for (const item of report.warnings || []) {
-    if (item.line) lastDiagnostics.warnLines.add(item.line);
-    if (item.uid) lastDiagnostics.warnUids.add(item.uid);
+    if (typeof item.line === "number" && item.line >= 2) {
+      lastDiagnostics.warnLines.add(item.line);
+    } else if (item.uid) {
+      lastDiagnostics.warnUids.add(item.uid);
+    }
   }
   renderTable();
 
@@ -716,7 +813,12 @@ function callWorker(action, payload) {
   return new Promise((resolve, reject) => {
     const id = reqSeq++;
     pendingRequests.set(id, { resolve, reject });
-    worker.postMessage({ id, action, payload });
+    try {
+      worker.postMessage({ id, action, payload });
+    } catch (err) {
+      pendingRequests.delete(id);
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
   });
 }
 
@@ -749,17 +851,20 @@ el.courseName.addEventListener("input", () => {
     state.deck_root = `${state.name.trim() || "Мой китайский"} [${state.course_id.slice(0, 8)}]`;
     el.courseDeckRoot.value = state.deck_root;
   }
+  markProjectChanged();
   saveDraft();
 });
 
 el.courseVersion.addEventListener("input", () => {
   state.version = el.courseVersion.value;
+  markProjectChanged();
   saveDraft();
 });
 
 el.courseDeckRoot.addEventListener("input", () => {
   state.deck_root = el.courseDeckRoot.value;
   state.deck_root_custom = true;
+  markProjectChanged();
   saveDraft();
 });
 
@@ -769,6 +874,7 @@ el.btnNewUuid.addEventListener("click", () => {
   if (!state.deck_root_custom) {
     state.deck_root = `${state.name.trim() || "Мой китайский"} [${state.course_id.slice(0, 8)}]`;
   }
+  markProjectChanged();
   syncSettingsToDom();
   saveDraft();
 });
@@ -778,6 +884,7 @@ function updateDirections() {
   if (el.dirWriting.checked) dirs.push("writing");
   if (el.dirTranslation.checked) dirs.push("translation");
   state.directions = dirs;
+  markProjectChanged();
   saveDraft();
 }
 
@@ -785,22 +892,28 @@ el.dirWriting.addEventListener("change", updateDirections);
 el.dirTranslation.addEventListener("change", updateDirections);
 el.optSubdecks.addEventListener("change", () => {
   state.layout.group_subdecks = el.optSubdecks.checked;
+  markProjectChanged();
   saveDraft();
 });
 el.optGroupPkgs.addEventListener("change", () => {
   state.layout.group_packages = el.optGroupPkgs.checked;
+  markProjectChanged();
   saveDraft();
 });
 el.optStrict.addEventListener("change", () => {
   state.strict = el.optStrict.checked;
+  markProjectChanged();
   saveDraft();
 });
 
 el.optUseKaiti.addEventListener("change", () => {
+  fontOpSeq += 1;
   state.use_kaiti = el.optUseKaiti.checked;
   if (state.use_kaiti) {
     fontStore = null;
+    state.custom_font_name = "";
   }
+  markProjectChanged();
   syncSettingsToDom();
   saveDraft();
 });
@@ -817,21 +930,29 @@ el.inputFont.addEventListener("change", async () => {
     renderSimpleError("Выбранный файл шрифта пуст (0 байт).");
     return;
   }
+  const seq = ++fontOpSeq;
   try {
     const buf = await file.arrayBuffer();
+    if (seq !== fontOpSeq) return;
     fontStore = { name: file.name, bytes: new Uint8Array(buf) };
     state.use_kaiti = false;
+    state.custom_font_name = file.name;
+    markProjectChanged();
     syncSettingsToDom();
     saveDraft(true);
   } catch (err) {
+    if (seq !== fontOpSeq) return;
     renderSimpleError(`Не удалось прочитать файл шрифта: ${err.message || err}`);
   }
 });
 
 el.btnClearFont.addEventListener("click", () => {
+  fontOpSeq += 1;
   fontStore = null;
+  state.custom_font_name = "";
+  markProjectChanged();
   syncSettingsToDom();
-  saveDraft();
+  saveDraft(true);
 });
 
 // Обработчики таблицы
@@ -844,6 +965,7 @@ function addEmptyRow() {
   const nextUid = slugifyUid("", state.rows.length + 1, used);
   const lastGroup = state.rows.length ? state.rows[state.rows.length - 1].group : "";
   state.rows.push({ ...emptyRow(nextUid), group: lastGroup });
+  markProjectChanged({ clearReport: true });
   saveDraft();
   renderTable();
   const lastTr = el.cardsTbody.lastElementChild;
@@ -864,11 +986,21 @@ function uniqueAudioKey(targetRow, rawName) {
     .replace(/[^A-Za-z0-9._-]+/g, "_")
     .replace(/^[._]+|[._]+$/g, "");
   const stem = cleanStem || uidStem || "clip";
-  const taken = new Set(
-    Array.from(audioStore.keys())
-      .filter((k) => k !== (targetRow && targetRow.audio))
-      .map((k) => k.toLowerCase())
+  const targetAudio = targetRow && targetRow.audio ? targetRow.audio : "";
+  const sharedWithOtherRow = Boolean(
+    targetAudio && state.rows.some((r) => r !== targetRow && r.audio === targetAudio)
   );
+  const taken = new Set();
+  for (const k of audioStore.keys()) {
+    if (sharedWithOtherRow || k !== targetAudio) {
+      taken.add(k.toLowerCase());
+    }
+  }
+  for (const r of state.rows) {
+    if (r !== targetRow && r.audio) {
+      taken.add(r.audio.toLowerCase());
+    }
+  }
   let candidate = `audio/${stem}.mp3`;
   let counter = 2;
   while (taken.has(candidate.toLowerCase())) {
@@ -888,6 +1020,7 @@ function attachAudioBytes(targetRow, rawName, bytes) {
   }
   targetRow.audio = key;
   pruneUnusedAudio();
+  markProjectChanged();
   saveDraft(true);
   renderTable();
 }
@@ -900,10 +1033,22 @@ el.rowAudioPicker.addEventListener("change", async () => {
     renderSimpleError("Выбранный MP3-файл пуст (0 байт).");
     return;
   }
+  if (file.size > MAX_AUDIO_BYTES) {
+    renderSimpleError("Файл больше 10 МБ — для карточки Anki используйте более короткий MP3.");
+    return;
+  }
+  const seq = nextRowAudioSeq(targetRow);
   try {
     const buf = await file.arrayBuffer();
-    attachAudioBytes(targetRow, file.name, new Uint8Array(buf));
+    if (!isRowAudioSeqCurrent(targetRow, seq) || !state.rows.includes(targetRow)) return;
+    const bytes = new Uint8Array(buf);
+    if (!looksLikeMp3Bytes(bytes)) {
+      renderSimpleError(`Файл «${file.name}» не похож на корректный MP3 (ожидается заголовок ID3 или MPEG-фрейм).`);
+      return;
+    }
+    attachAudioBytes(targetRow, file.name, bytes);
   } catch (err) {
+    if (!isRowAudioSeqCurrent(targetRow, seq)) return;
     renderSimpleError(`Не удалось прочитать MP3-файл: ${err.message || err}`);
   }
 });
@@ -941,6 +1086,54 @@ el.audioUrlDialog.addEventListener("close", () => {
   el.btnAudioUrlFetch.textContent = "Загрузить MP3";
 });
 
+class SizeLimitError extends Error {
+  constructor() {
+    super("size-limit");
+    this.name = "SizeLimitError";
+  }
+}
+
+async function readResponseWithLimit(res, maxBytes, signal) {
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        if (signal && signal.aborted) {
+          await reader.cancel().catch(() => {});
+          const abortErr = new Error("Aborted");
+          abortErr.name = "AbortError";
+          throw abortErr;
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new SizeLimitError();
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return merged;
+  }
+  const buf = await res.arrayBuffer();
+  if (buf.byteLength > maxBytes) {
+    throw new SizeLimitError();
+  }
+  return new Uint8Array(buf);
+}
+
 async function fetchAudioFromUrl() {
   if (isFetchingAudioUrl) return;
   const targetRow = activeAudioRow;
@@ -966,6 +1159,7 @@ async function fetchAudioFromUrl() {
     return;
   }
 
+  const seq = nextRowAudioSeq(targetRow);
   const controller = new AbortController();
   audioUrlAbortController = controller;
   isFetchingAudioUrl = true;
@@ -973,7 +1167,7 @@ async function fetchAudioFromUrl() {
   el.btnAudioUrlFetch.textContent = "Загружаю...";
   try {
     const res = await fetch(parsed.href, { mode: "cors", signal: controller.signal });
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted || !isRowAudioSeqCurrent(targetRow, seq)) return;
     if (!res.ok) {
       showAudioUrlError(
         `Сервер вернул ошибку ${res.status}. Попробуйте скачать файл вручную и прикрепить кнопкой «+ MP3».`,
@@ -1002,19 +1196,14 @@ async function fetchAudioFromUrl() {
       return;
     }
     const contentLength = Number(res.headers.get("content-length") || "0");
-    if (Number.isFinite(contentLength) && contentLength > 10 * 1024 * 1024) {
+    if (Number.isFinite(contentLength) && contentLength > MAX_AUDIO_BYTES) {
       showAudioUrlError("Файл больше 10 МБ — для карточки Anki используйте более короткий MP3.");
       return;
     }
-    const buf = await res.arrayBuffer();
-    if (controller.signal.aborted) return;
-    const bytes = new Uint8Array(buf);
+    const bytes = await readResponseWithLimit(res, MAX_AUDIO_BYTES, controller.signal);
+    if (controller.signal.aborted || !isRowAudioSeqCurrent(targetRow, seq)) return;
     if (bytes.byteLength < 128) {
       showAudioUrlError("Файл слишком маленький и не похож на MP3.");
-      return;
-    }
-    if (bytes.byteLength > 10 * 1024 * 1024) {
-      showAudioUrlError("Файл больше 10 МБ — для карточки Anki используйте более короткий MP3.");
       return;
     }
     const head = new TextDecoder("ascii", { fatal: false }).decode(bytes.slice(0, 64)).trimStart().toLowerCase();
@@ -1022,8 +1211,8 @@ async function fetchAudioFromUrl() {
       showAudioUrlError("По ссылке вернулась веб-страница или JSON вместо MP3-файла.", parsed.href);
       return;
     }
-    if (!contentType.startsWith("audio/") && !looksLikeMp3Bytes(bytes)) {
-      showAudioUrlError("Содержимое по ссылке не распознано как MP3-файл.", parsed.href);
+    if (!looksLikeMp3Bytes(bytes)) {
+      showAudioUrlError("Содержимое по ссылке не распознано как MP3-файл (требуется формат MP3 с заголовком ID3 или MPEG).", parsed.href);
       return;
     }
     let urlBasename = "";
@@ -1037,6 +1226,10 @@ async function fetchAudioFromUrl() {
     el.audioUrlDialog.close();
   } catch (err) {
     if (err && err.name === "AbortError") return;
+    if (err && err.name === "SizeLimitError") {
+      showAudioUrlError("Файл больше 10 МБ — для карточки Anki используйте более короткий MP3.");
+      return;
+    }
     showAudioUrlError(
       "Браузер не смог скачать файл напрямую: сайт не разрешает загрузку со сторонних страниц (ограничение CORS — так часто бывает на Forvo). Сохраните MP3 вручную и прикрепите кнопкой «+ MP3».",
       parsed.href
@@ -1067,7 +1260,13 @@ el.btnPasteModal.addEventListener("click", () => {
 
 el.btnPasteApply.addEventListener("click", () => {
   const existing = el.pasteReplace.checked ? [] : state.rows.map((r) => r.uid);
-  const parsed = parseTableText(el.pasteTextarea.value, existing);
+  let parsed;
+  try {
+    parsed = parseTableText(el.pasteTextarea.value, existing);
+  } catch (err) {
+    alert(`Ошибка разбора таблицы: ${err.message || err}`);
+    return;
+  }
   if (!parsed.length) {
     alert("Не удалось распознать строки. Вставьте хотя бы одну строку с иероглифом, пиньинем и переводом.");
     return;
@@ -1078,7 +1277,7 @@ el.btnPasteApply.addEventListener("click", () => {
   } else {
     state.rows.push(...parsed);
   }
-  clearDiagnostics();
+  markProjectChanged({ clearReport: true });
   saveDraft(true);
   renderTable();
   el.pasteDialog.close();
@@ -1104,7 +1303,7 @@ el.inputUploadTsv.addEventListener("change", async () => {
     }
     state.rows = parsed;
     pruneUnusedAudio();
-    clearDiagnostics();
+    markProjectChanged({ clearReport: true });
     saveDraft(true);
     renderTable();
   } catch (err) {
@@ -1113,31 +1312,53 @@ el.inputUploadTsv.addEventListener("change", async () => {
 });
 
 el.btnDownloadTsv.addEventListener("click", () => {
-  const exportRows = state.rows.map((row) => ({
-    ...row,
-    audio: row.audio && audioStore.has(row.audio) ? row.audio : "",
-  }));
-  const tsv = serializeRowsToTsv(exportRows);
+  const tsv = serializeRowsToTsv(state.rows);
   downloadBlob(new TextEncoder().encode(tsv), "cards.tsv", "text/tab-separated-values;charset=utf-8");
 });
 
 el.btnLoadStarter.addEventListener("click", () => {
   if (state.rows.length && !confirm("Заменить текущую таблицу стартовым примером из 6 карточек?")) return;
+  if (audioUrlAbortController) {
+    audioUrlAbortController.abort();
+    audioUrlAbortController = null;
+  }
+  activeAudioRow = null;
   state.rows = createStarterRows();
   pruneUnusedAudio();
-  clearDiagnostics();
+  markProjectChanged({ clearReport: true });
   saveDraft(true);
   renderTable();
 });
 
 el.btnClearRows.addEventListener("click", () => {
   if (state.rows.length && !confirm("Очистить все строки таблицы?")) return;
+  if (audioUrlAbortController) {
+    audioUrlAbortController.abort();
+    audioUrlAbortController = null;
+  }
+  activeAudioRow = null;
   state.rows = [emptyRow("card-001")];
   pruneUnusedAudio();
-  clearDiagnostics();
+  markProjectChanged({ clearReport: true });
   saveDraft(true);
   renderTable();
 });
+
+function confirmUnattachedMedia(actionLabel) {
+  const missingAudioCount = state.rows.filter((r) => r.audio && !audioStore.has(r.audio)).length;
+  const missingFont = Boolean(state.custom_font_name && !fontStore && !state.use_kaiti);
+  if (!missingAudioCount && !missingFont) return true;
+  const parts = [];
+  if (missingAudioCount) {
+    parts.push(`не прикреплены аудиофайлы для ${missingAudioCount} карточек`);
+  }
+  if (missingFont) {
+    parts.push(`не прикреплён шрифт «${state.custom_font_name}»`);
+  }
+  return confirm(
+    `В текущей сессии ${parts.join(" и ")} (браузер не сохраняет бинарные файлы после перезагрузки страницы). Продолжить ${actionLabel} без них?`
+  );
+}
 
 // Проверка, сборка, сохранение и открытие ZIP
 async function runWithBusy(label, fn) {
@@ -1148,18 +1369,25 @@ async function runWithBusy(label, fn) {
     return await fn();
   } finally {
     busy = false;
-    setEngineStatus("ready", "Движок hanzi-anki готов");
+    if (engineReady) {
+      setEngineStatus("ready", "Движок hanzi-anki готов");
+    }
     updateActionButtons();
   }
 }
 
 el.btnCheck.addEventListener("click", async () => {
   try {
+    const startRev = projectRevision;
     const report = await runWithBusy("Проверяю курс...", async () => {
       const projectJson = JSON.stringify(buildProjectPayload());
       const { audio, font } = await collectWorkerMedia();
       return callWorker("check", { projectJson, audio, font });
     });
+    if (projectRevision !== startRev) {
+      renderSimpleWarn("Данные курса изменились во время проверки — нажмите «Проверить курс» ещё раз.");
+      return;
+    }
     renderReport(report);
   } catch (err) {
     renderSimpleError(err.message);
@@ -1167,11 +1395,17 @@ el.btnCheck.addEventListener("click", async () => {
 });
 
 el.btnBuild.addEventListener("click", async () => {
+  if (!confirmUnattachedMedia("сборку .apkg")) return;
   try {
+    const startRev = projectRevision;
     await runWithBusy("Проверяю и собираю .apkg...", async () => {
       const projectJson = JSON.stringify(buildProjectPayload());
       const { audio, font } = await collectWorkerMedia();
       const report = await callWorker("check", { projectJson, audio, font });
+      if (projectRevision !== startRev) {
+        renderSimpleWarn("Данные курса изменились во время проверки — сборка отменена. Нажмите «Собрать .apkg» повторно.");
+        return;
+      }
       if (!report.ok) {
         renderReport(report);
         return;
@@ -1179,6 +1413,12 @@ el.btnBuild.addEventListener("click", async () => {
       const { meta, buffer } = await callWorker("build", { projectJson, audio, font });
       downloadBlob(buffer, meta.filename);
       const kb = Math.max(1, Math.round(meta.size / 1024));
+      if (projectRevision !== startRev) {
+        renderSimpleWarn(
+          `Скачан файл ${meta.filename} (${kb} КБ), но таблица была изменена во время сборки — при необходимости пересоберите.`
+        );
+        return;
+      }
       renderReport(
         report,
         `Готово! Скачан файл ${meta.filename} (${kb} КБ, пакетов: ${meta.packages.length}). Откройте его в Anki.`
@@ -1190,6 +1430,7 @@ el.btnBuild.addEventListener("click", async () => {
 });
 
 el.btnSaveZip.addEventListener("click", async () => {
+  if (!confirmUnattachedMedia("сохранение проекта .zip")) return;
   try {
     await runWithBusy("Упаковываю проект .zip...", async () => {
       const projectJson = JSON.stringify(buildProjectPayload());
@@ -1210,10 +1451,20 @@ el.btnOpenZip.addEventListener("click", () => {
 el.inputOpenZip.addEventListener("change", async () => {
   const file = el.inputOpenZip.files && el.inputOpenZip.files[0];
   if (!file) return;
+  fontOpSeq += 1;
   try {
     await runWithBusy("Открываю проект .zip...", async () => {
       const bytes = new Uint8Array(await file.arrayBuffer());
       const { project, audio, font } = await callWorker("importZip", { bytes });
+      fontOpSeq += 1;
+      if (audioUrlAbortController) {
+        audioUrlAbortController.abort();
+        audioUrlAbortController = null;
+      }
+      activeAudioRow = null;
+      el.audioPreview.pause();
+      el.audioPreview.removeAttribute("src");
+      el.audioPreview.load();
       audioStore.clear();
       for (const url of audioObjectUrls.values()) URL.revokeObjectURL(url);
       audioObjectUrls.clear();
@@ -1222,6 +1473,7 @@ el.inputOpenZip.addEventListener("change", async () => {
       }
       fontStore = font ? { name: font.name, bytes: new Uint8Array(font.buffer) } : null;
       state.use_kaiti = false;
+      state.custom_font_name = fontStore ? fontStore.name : "";
       Object.assign(state, {
         course_id: project.course_id,
         name: project.name,
@@ -1247,7 +1499,7 @@ el.inputOpenZip.addEventListener("change", async () => {
         strict: Boolean(project.strict),
         rows: project.rows.length ? project.rows.map(sanitizeRow) : [emptyRow("card-001")],
       });
-      lastDiagnostics = { errorLines: new Set(), warnLines: new Set(), errorUids: new Set(), warnUids: new Set() };
+      markProjectChanged({ clearReport: true });
       saveDraft(true);
       syncSettingsToDom();
       renderTable();

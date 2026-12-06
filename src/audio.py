@@ -13,6 +13,7 @@ from validators import CardRecord, ValidationError
 ROOT = Path(__file__).resolve().parents[1]
 AUDIO_DIR = ROOT / "private" / "audio"
 MANIFEST_PATH = AUDIO_DIR / "manifest.json"
+ALLOWED_AUDIO_SUFFIXES = frozenset({".mp3", ".wav", ".ogg", ".m4a", ".opus", ".flac"})
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,7 @@ def load_audio_files(manifest_path: Path = MANIFEST_PATH) -> dict[str, AudioFile
             or path.name != filename
             or "/" in filename
             or "\\" in filename
+            or path.suffix.lower() not in ALLOWED_AUDIO_SUFFIXES
             or not path.is_file()
         ):
             raise ValidationError(f"Аудиофайл для {uid!r} отсутствует или имеет небезопасное имя: {filename!r}")

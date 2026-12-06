@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import posixpath
@@ -25,6 +26,7 @@ from hanzi_anki.cli import _ensure_engine_path
 _ensure_engine_path()
 
 from build_course import build_course, check_course_path
+from course import ALLOWED_COURSE_COLUMNS, REQUIRED_COURSE_COLUMNS
 from validators import ValidationError
 
 STUDIO_COLUMNS: tuple[str, ...] = (
@@ -74,17 +76,16 @@ def _safe_filename(
     return f"{stem}{suffix}"
 
 
-def _sanitize_tsv_cell(value: object) -> str:
+def _sanitize_tsv_cell(value: object, *, line: int | None = None) -> str:
     if value is None:
         return ""
-    return (
-        str(value)
-        .replace("\t", " ")
-        .replace("\r", " ")
-        .replace("\n", " ")
-        .replace("\x1f", "")
-        .strip()
-    )
+    text = str(value)
+    if "\x1f" in text:
+        prefix = f"Строка {line}: " if line is not None else ""
+        raise ValidationError(
+            f"{prefix}недопустимый управляющий символ U+001F (разделитель полей Anki)"
+        )
+    return text.replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()
 
 
 def _serialize_course_toml(project: dict[str, Any], *, font_relpath: str | None = None) -> str:
@@ -174,7 +175,7 @@ def _serialize_cards_tsv(rows: list[dict[str, Any]], audio_map: dict[str, str]) 
         values: list[str] = []
         for col in STUDIO_COLUMNS:
             if col == "audio":
-                raw_audio = _sanitize_tsv_cell(row.get("audio", ""))
+                raw_audio = _sanitize_tsv_cell(row.get("audio", ""), line=idx)
                 if not raw_audio:
                     values.append("")
                 elif raw_audio in audio_map:
@@ -184,7 +185,7 @@ def _serialize_cards_tsv(rows: list[dict[str, Any]], audio_map: dict[str, str]) 
                         f"Строка {idx}: аудиофайл {raw_audio!r} не прикреплён к проекту"
                     )
             else:
-                values.append(_sanitize_tsv_cell(row.get(col, "")))
+                values.append(_sanitize_tsv_cell(row.get(col, ""), line=idx))
         lines.append("\t".join(values))
     return "\n".join(lines) + "\n"
 
@@ -212,6 +213,8 @@ def _subset_font_for_course(
 
     try:
         with TTFont(io.BytesIO(font_bytes), recalcTimestamp=False) as font:
+            if not font.getBestCmap():
+                return font_name, font_bytes
             options = ft_subset.Options()
             options.name_IDs = ["*"]
             options.name_languages = ["*"]
@@ -232,7 +235,7 @@ def _subset_font_for_course(
                 font.save(out)
                 suffix = ".otf" if font.sfntVersion == "OTTO" else ".ttf"
                 return f"{stem}{suffix}", out.getvalue()
-    except (ImportError, OSError, TTLibError, struct.error, zlib.error, ValueError, RuntimeError):
+    except (ImportError, OSError, TTLibError, KeyError, struct.error, zlib.error, ValueError, RuntimeError):
         return font_name, font_bytes
 
 
@@ -401,6 +404,9 @@ def build_project(
         return json.dumps(meta, ensure_ascii=False), data
 
 
+_STUDIO_META_FILENAME = ".hanzi-studio.json"
+
+
 def export_project_zip(
     project_json: str,
     audio_files: dict[str, bytes] | None = None,
@@ -418,11 +424,22 @@ def export_project_zip(
             audio_files=audio_files,
             font_file=font_file,
         )
+        if project.get("strict"):
+            (course_dir / _STUDIO_META_FILENAME).write_text(
+                json.dumps({"strict": True}, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+        files = [item for item in sorted(course_dir.rglob("*")) if item.is_file()]
+        total_uncompressed = sum(item.stat().st_size for item in files)
+        if total_uncompressed > _MAX_ZIP_UNCOMPRESSED_BYTES:
+            raise ValidationError(
+                "Проект превышает лимит 64 МБ в распакованном виде — "
+                "уменьшите размер аудио или шрифта перед сохранением в .zip"
+            )
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for item in sorted(course_dir.rglob("*")):
-                if item.is_file():
-                    zf.write(item, arcname=item.relative_to(course_dir).as_posix())
+            for item in files:
+                zf.write(item, arcname=item.relative_to(course_dir).as_posix())
         data = buf.getvalue()
         meta = {"filename": f"{slug}-project.zip", "size": len(data)}
         return json.dumps(meta, ensure_ascii=False), data
@@ -487,6 +504,21 @@ def import_project_zip(
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ValidationError(f"Не удалось прочитать course.toml в архиве: {exc}") from exc
 
+    schema_version = raw_toml.get("schema_version")
+    if type(schema_version) is not int or schema_version != 1:
+        raise ValidationError("course.toml в архиве должен иметь целочисленное schema_version = 1")
+    raw_course_id = raw_toml.get("course_id")
+    if not isinstance(raw_course_id, str) or not raw_course_id.strip():
+        raise ValidationError("В course.toml архива отсутствует обязательный course_id")
+    course_id = raw_course_id.strip()
+    try:
+        if str(uuid.UUID(course_id)) != course_id:
+            raise ValueError("non-canonical uuid")
+    except ValueError as exc:
+        raise ValidationError(
+            f"course_id {course_id!r} в course.toml должен быть каноническим UUID в нижнем регистре"
+        ) from exc
+
     source_name = str(raw_toml.get("source") or "cards.tsv")
     tsv_key = _normalize_zip_relpath(prefix, source_name)
     if tsv_key not in entries:
@@ -497,19 +529,44 @@ def import_project_zip(
     except UnicodeDecodeError as exc:
         raise ValidationError(f"Словарь {source_name!r} в архиве должен быть в кодировке UTF-8: {exc}") from exc
 
-    reader = csv.DictReader(
-        io.StringIO(tsv_text),
-        delimiter="\t",
-        quoting=csv.QUOTE_NONE,
-    )
     rows: list[dict[str, str]] = []
-    for raw_row in reader:
-        row = {col: (raw_row.get(col) or "").strip() for col in STUDIO_COLUMNS}
-        if not any(row.values()):
-            continue
-        if not row["kind"]:
-            row["kind"] = "word"
-        rows.append(row)
+    try:
+        reader = csv.DictReader(
+            io.StringIO(tsv_text, newline=""),
+            delimiter="\t",
+            quoting=csv.QUOTE_NONE,
+        )
+        fieldnames = reader.fieldnames
+        if not fieldnames:
+            raise ValidationError(f"Словарь {source_name!r} в архиве имеет пустой заголовок")
+        if len(set(fieldnames)) != len(fieldnames):
+            raise ValidationError(f"Словарь {source_name!r} содержит повторяющиеся имена колонок")
+        missing_cols = [col for col in REQUIRED_COURSE_COLUMNS if col not in fieldnames]
+        if missing_cols:
+            raise ValidationError(
+                f"В словаре {source_name!r} отсутствуют обязательные колонки: {', '.join(missing_cols)}"
+            )
+        unknown_cols = [col for col in fieldnames if col not in ALLOWED_COURSE_COLUMNS]
+        if unknown_cols:
+            raise ValidationError(
+                f"В словаре {source_name!r} обнаружены неизвестные колонки: {', '.join(unknown_cols)}"
+            )
+        for raw_row in reader:
+            line = reader.line_num
+            if None in raw_row:
+                raise ValidationError(f"{source_name}, строка {line}: лишние TSV-колонки")
+            if any(raw_row.get(col) is None for col in fieldnames):
+                raise ValidationError(
+                    f"{source_name}, строка {line}: недостаточно TSV-колонок (ожидается {len(fieldnames)})"
+                )
+            row = {col: (raw_row.get(col) or "").strip() for col in STUDIO_COLUMNS}
+            if not any(row.values()):
+                continue
+            if not row["kind"]:
+                row["kind"] = "word"
+            rows.append(row)
+    except csv.Error as exc:
+        raise ValidationError(f"Не удалось разобрать словарь {source_name!r}: {exc}") from exc
 
     audio_files: dict[str, bytes] = {}
     for row in rows:
@@ -519,13 +576,72 @@ def import_project_zip(
             if entries.get(full_key):
                 audio_files[rel_audio] = entries[full_key]
 
+    # Поддержка CLI-проектов с [audio] manifest: импортируем озвучки и привязываем к строкам.
+    audio_cfg = raw_toml.get("audio") if isinstance(raw_toml.get("audio"), dict) else {}
+    audio_manifest = str(audio_cfg.get("manifest") or "").strip()
+    if audio_manifest:
+        manifest_key = _normalize_zip_relpath(prefix, audio_manifest)
+        if manifest_key not in entries:
+            raise ValidationError(f"В архиве не найден аудиоманифест {audio_manifest!r}")
+        try:
+            manifest_data = json.loads(entries[manifest_key].decode("utf-8-sig"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValidationError(f"Не удалось прочитать аудиоманифест {audio_manifest!r}: {exc}") from exc
+        if not isinstance(manifest_data, dict) or not isinstance(manifest_data.get("entries"), dict):
+            raise ValidationError(f"Некорректная структура аудиоманифеста {audio_manifest!r}")
+        manifest_dir = posixpath.dirname(manifest_key)
+        manifest_prefix = f"{manifest_dir}/" if manifest_dir else ""
+        manifest_entries = manifest_data["entries"]
+        imported_from_manifest = 0
+        for row in rows:
+            if row.get("audio"):
+                continue
+            uid = row.get("uid", "")
+            meta_entry = manifest_entries.get(uid)
+            if not isinstance(meta_entry, dict):
+                continue
+            fname = meta_entry.get("filename")
+            expected_sha = meta_entry.get("sha256")
+            if not isinstance(fname, str) or not fname or "/" in fname or "\\" in fname:
+                continue
+            clip_key = _normalize_zip_relpath(manifest_prefix, fname)
+            payload = entries.get(clip_key)
+            if not payload:
+                continue
+            if (
+                isinstance(expected_sha, str)
+                and expected_sha
+                and hashlib.sha256(payload).hexdigest() != expected_sha
+            ):
+                raise ValidationError(
+                    f"Контрольная сумма аудиофайла {fname!r} для {uid!r} не совпадает с манифестом"
+                )
+            studio_audio_key = f"audio/{fname}"
+            row["audio"] = studio_audio_key
+            audio_files[studio_audio_key] = payload
+            imported_from_manifest += 1
+        if imported_from_manifest > 0:
+            # Аудио перенесено в локальные вложения строк Studio, внешний manifest больше не нужен.
+            audio_manifest = ""
+
     font_file: tuple[str, bytes] | None = None
     font_cfg = raw_toml.get("font")
     if isinstance(font_cfg, dict) and font_cfg.get("path"):
         rel_font = str(font_cfg["path"]).strip()
         full_font_key = _normalize_zip_relpath(prefix, rel_font)
-        if entries.get(full_font_key):
-            font_file = (PurePosixPath(rel_font.replace("\\", "/")).name, entries[full_font_key])
+        if not entries.get(full_font_key):
+            raise ValidationError(f"В архиве не найден объявленный в course.toml шрифт {rel_font!r}")
+        font_file = (PurePosixPath(rel_font.replace("\\", "/")).name, entries[full_font_key])
+
+    studio_meta_key = _normalize_zip_relpath(prefix, _STUDIO_META_FILENAME)
+    strict_flag = False
+    if entries.get(studio_meta_key):
+        try:
+            studio_meta = json.loads(entries[studio_meta_key].decode("utf-8-sig"))
+            if isinstance(studio_meta, dict):
+                strict_flag = bool(studio_meta.get("strict", False))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            strict_flag = False
 
     layout_raw = raw_toml.get("layout") if isinstance(raw_toml.get("layout"), dict) else {}
     pkg_names_raw = layout_raw.get("package_names") if isinstance(layout_raw.get("package_names"), dict) else {}
@@ -539,11 +655,9 @@ def import_project_zip(
     directions = list(raw_dirs) if isinstance(raw_dirs, list) else ["writing", "translation"]
     raw_err_codes = validation_raw.get("error_codes")
     error_codes = list(raw_err_codes) if isinstance(raw_err_codes, list) else []
-    audio_cfg = raw_toml.get("audio") if isinstance(raw_toml.get("audio"), dict) else {}
-    audio_manifest = str(audio_cfg.get("manifest") or "").strip()
 
     project = {
-        "course_id": str(raw_toml.get("course_id") or uuid.uuid4()),
+        "course_id": course_id,
         "name": str(raw_toml.get("name") or "Мой китайский"),
         "version": str(raw_toml.get("version") or "1.0.0"),
         "deck_root": str(raw_toml.get("deck_root") or ""),
@@ -559,7 +673,7 @@ def import_project_zip(
             "error_codes": error_codes,
         },
         "audio_manifest": audio_manifest,
-        "strict": False,
+        "strict": strict_flag,
         "rows": rows,
         "font_name": font_file[0] if font_file else None,
     }

@@ -170,9 +170,15 @@ assert.equal(cards.checkPinyin("zhe4rde0", "zher4de0").ok, true);
 assert.match(cards.checkPinyin("zhe3r", "zher4").message, /тоны/);
 assert.equal(cards.checkPinyin("zhe4rr", "zhe4r").ok, false);
 
-// Non-QWERTY Latin keyboards (QWERTZ/AZERTY) keep native Latin letters in pinyin input.
+// Non-QWERTY Latin keyboards (QWERTZ/AZERTY) keep native Latin letters, digits, and ü in pinyin input.
 assert.equal(cards.keyInLayout(key("KeyZ", "y"), "en"), "y");
 assert.equal(cards.keyInLayout(key("KeyQ", "a"), "en"), "a");
+assert.equal(cards.keyInLayout(key("Digit1", "1", { shiftKey: true }), "en"), "1");
+assert.equal(cards.keyInLayout(key("BracketLeft", "ü"), "en"), null);
+
+// Erhua before whitespace matches joined form (zhe4r an1 == zher4an1).
+assert.equal(cards.checkPinyin("zhe4r an1", "zher4an1").ok, true);
+assert.equal(cards.checkPinyin("zher4an1", "zhe4r an1").ok, true);
 
 // Nasal syllabic interjections keep tone marks; syllable-boundary mismatch is not reported as tone-only.
 assert.equal(cards.numericPinyinToMarked("m2"), "ḿ");
