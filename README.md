@@ -1,5 +1,9 @@
 # hanzi-anki — генератор офлайн-колод Anki для китайского языка
 
+[![CI](https://github.com/turnbluee/hanzi-anki/actions/workflows/ci.yml/badge.svg)](https://github.com/turnbluee/hanzi-anki/actions/workflows/ci.yml)
+[![Studio](https://github.com/turnbluee/hanzi-anki/actions/workflows/pages.yml/badge.svg)](https://turnbluee.github.io/hanzi-anki/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Инструмент превращает подготовленный автором словарь (`cards.tsv`) в офлайн-колоду Anki с проверкой ответов, рукописной прописью и обновлениями без потери прогресса.
 
 - **Без терминала (в браузере):** откройте веб-конструктор **[hanzi-anki Studio](https://turnbluee.github.io/hanzi-anki/)** — таблица карточек, вставка из Excel / Google Sheets, прикрепление MP3, проверка и скачивание готового `.apkg` прямо в браузере (через Pyodide, данные никуда не отправляются).
@@ -156,7 +160,8 @@ make build-starter
 
 ## Устройство проекта и лицензии
 
-- `src/hanzi_anki/` и `pyproject.toml` — устанавливаемый CLI-пакет `hanzi-anki` (`init`, `check`, `build`, `bootstrap-audio`).
+- `src/hanzi_anki/` и `pyproject.toml` — устанавливаемый CLI-пакет `hanzi-anki` (`init`, `check`, `build`, `bootstrap-audio`) и `web_bridge.py` для Pyodide.
+- `studio/` и `scripts/build_studio.py` — веб-конструктор [hanzi-anki Studio](https://turnbluee.github.io/hanzi-anki/) (работает в браузере через Pyodide без сервера).
 - `src/` — ядро генератора (`course.py`, `build_course.py`, `build_deck.py`, `build_assets.py`, `pinyin.py`, `validators.py`) и утилиты аудио (`audio.py`, `bootstrap_audio.py`, `download_audio.py`, `azure_speech.py`).
 - `examples/starter/` — автономный стартовый курс-пример.
 - `templates/`, `web/card.js` — 11-польный набор шаблонов Anki и клиентская логика карточек.
