@@ -3,14 +3,10 @@ node_modules/
 __pycache__/
 .pytest_cache/
 *.py[cod]
-assets/generated/*
-!assets/generated/.gitkeep
-dist/*
-!dist/.gitkeep
+assets/generated/
+dist/
 site/
 private/
-CLAUDE_PROMPT.md
-system-diagnostics.txt
 *.egg-info/
 build/
 

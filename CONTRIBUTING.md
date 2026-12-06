@@ -10,7 +10,7 @@ cd hanzi-anki
 python -m venv .venv
 source .venv/bin/activate
 make install
-python -m pip install -r requirements-anki-test.txt
+python -m pip install -e ".[anki-test]"
 ```
 
 ## Инварианты архитектуры

@@ -1,4 +1,0 @@
-genanki==0.13.1
-fonttools[woff]==4.68.0
-pytest==9.1.1
-ruff==0.16.10

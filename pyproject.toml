@@ -14,6 +14,15 @@ dependencies = [
     "fonttools[woff]>=4.50,<5",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+]
+anki-test = [
+    "anki==26.9.4",
+]
+
 [project.scripts]
 hanzi-anki = "hanzi_anki.cli:main"
 
@@ -37,3 +46,10 @@ packages = ["src/hanzi_anki"]
 
 [tool.ruff]
 target-version = "py311"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+filterwarnings = [
+    "ignore:'asyncio.iscoroutinefunction' is deprecated:DeprecationWarning:cached_property",
+]

@@ -1,7 +1,7 @@
 .PHONY: install validate test vendor build-starter studio clean clean-generated
 
 install:
-	python -m pip install -r requirements.txt
+	python -m pip install -e ".[dev]"
 	npm install
 
 validate:
@@ -23,7 +23,6 @@ studio:
 	python scripts/build_studio.py --output-dir site
 
 clean-generated:
-	find assets/generated -type f ! -name .gitkeep -delete
-	find dist -maxdepth 1 -type f -name '*.apkg' -delete
+	rm -rf assets/generated dist
 
 clean: clean-generated
