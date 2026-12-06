@@ -13,14 +13,16 @@
       <button id="show-hint" class="secondary tappable" type="button">Подсказка</button>
     </div>
   </section>
-  <div class="form-row">
-    <label for="pinyin-input">Pinyin</label>
-    <input id="pinyin-input" class="tappable" type="text" lang="en" inputmode="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
-  </div>
-  <div id="pinyin-status" class="status" aria-live="polite"></div>
-  <div class="actions">
-    <button id="check-answer" class="tappable" type="button">Проверить</button>
-  </div>
+  <form id="answer-form" class="answer-form" novalidate>
+    <div class="form-row">
+      <label for="pinyin-input">Pinyin</label>
+      <input id="pinyin-input" class="tappable" type="text" lang="en" inputmode="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done">
+    </div>
+    <div id="pinyin-status" class="status" aria-live="polite"></div>
+    <div class="actions">
+      <button id="check-answer" class="tappable" type="button">Проверить</button>
+    </div>
+  </form>
 </main>
 <div class="secret-fields" aria-hidden="true">
   <span id="field-course-id">__COURSE_ID__</span><span id="field-uid">{{UID}}</span><span id="field-hanzi">{{Hanzi}}</span><span id="field-writing-target">{{WritingTarget}}</span><span id="field-pinyin">{{Pinyin}}</span><span id="field-pinyin-accepted">{{PinyinAccepted}}</span><span id="field-hanzi-data" data-src="_hanzi-data.js"></span>

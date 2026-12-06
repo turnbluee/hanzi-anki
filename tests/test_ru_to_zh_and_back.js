@@ -874,4 +874,34 @@ function createRuToZhEnv({ hanzi = "U盘", pinyin = "you1pan2", mobile = false, 
   assert.equal(env.storage.has(key), false);
 }
 
+// 17. Clicking Check on a fully correct ru-to-zh attempt flips immediately; mobile Enter checks & focuses Check if wrong or flips if right.
+{
+  const env = createRuToZhEnv({ hanzi: "你", pinyin: "ni3", hanziData: { "你": { strokes: ["a"] } } });
+  env.writers[0].quizOptions.onComplete();
+  env.nodes["pinyin-input"].value = "ni3";
+  env.nodes["check-answer"].click();
+  assert.equal(env.nodes["check-answer"].hidden, true);
+  assert.equal(env.flips.length, 1);
+
+  const mobileEnv = createRuToZhEnv({ hanzi: "你", pinyin: "ni3", mobile: true, hanziData: { "你": { strokes: ["a"] } } });
+  mobileEnv.nodes["pinyin-input"].value = "wo3";
+  mobileEnv.nodes["pinyin-input"].focus();
+  const wrongEnter = new Event("keydown", { cancelable: true });
+  Object.assign(wrongEnter, { key: "Enter" });
+  mobileEnv.nodes["pinyin-input"].dispatchEvent(wrongEnter);
+  assert.equal(wrongEnter.defaultPrevented, true);
+  assert.equal(mobileEnv.flips.length, 0);
+  assert.equal(mobileEnv.document.activeElement, mobileEnv.nodes["check-answer"]);
+
+  // Now complete writing and fix pinyin -> mobile Enter flips immediately.
+  mobileEnv.writers[0].quizOptions.onComplete();
+  mobileEnv.nodes["pinyin-input"].value = "ni3";
+  mobileEnv.nodes["pinyin-input"].focus();
+  const rightEnter = new Event("keydown", { cancelable: true });
+  Object.assign(rightEnter, { key: "Enter" });
+  mobileEnv.nodes["pinyin-input"].dispatchEvent(rightEnter);
+  assert.equal(mobileEnv.flips.length, 1);
+  assert.equal(mobileEnv.flips[0].writingPerfect && mobileEnv.flips[0].pinyinOk, true);
+}
+
 console.log("card.js: ru-to-zh handwriting, hint, stroke hint, dark mode, race guards, draft check, back replay, audio F8 passed");

@@ -443,6 +443,47 @@
     return false;
   }
 
+  function focusCheckButton() {
+    var button = document.getElementById("check-answer");
+    if (!button || button.hidden || button.disabled) return;
+    if (typeof button.focus === "function") button.focus();
+    if (typeof button.scrollIntoView === "function") {
+      try { button.scrollIntoView({ block: "nearest" }); } catch (_) { /* ignore */ }
+    }
+  }
+
+  function bindMobileFieldEnter(input, onEnter) {
+    if (!input) return;
+    if (input.chineseCardsMobileEnterHandler) {
+      input.removeEventListener("keydown", input.chineseCardsMobileEnterHandler);
+      delete input.chineseCardsMobileEnterHandler;
+    }
+    if (!isMobileCard() || !onEnter) return;
+    input.chineseCardsMobileEnterHandler = function (event) {
+      if (event.defaultPrevented || event.repeat ||
+          event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (event.key !== "Enter" && event.keyCode !== 13) return;
+      event.preventDefault();
+      event.stopPropagation();
+      onEnter();
+    };
+    input.addEventListener("keydown", input.chineseCardsMobileEnterHandler);
+  }
+
+  function bindAnswerFormSubmit(onMobileSubmit) {
+    var form = document.getElementById("answer-form");
+    if (!form) return;
+    if (form.chineseCardsSubmitHandler) {
+      form.removeEventListener("submit", form.chineseCardsSubmitHandler);
+      delete form.chineseCardsSubmitHandler;
+    }
+    form.chineseCardsSubmitHandler = function (event) {
+      event.preventDefault();
+      if (isMobileCard() && onMobileSubmit) onMobileSubmit();
+    };
+    form.addEventListener("submit", form.chineseCardsSubmitHandler);
+  }
+
   function bindCheckEnter(handleEnter) {
     unbindCheckEnter();
     if (isMobileCard()) return;
@@ -1056,7 +1097,23 @@
         pinyinHintUsed: pinyinHintUsed,
         hintUsed: writingHintUsed || pinyinHintUsed
       });
+      if (writing.ok && pinyin.ok && !answerRequested) {
+        answerRequested = showAnkiAnswer();
+      }
     });
+    function submitMobilePinyin() {
+      if (answerRequested) return;
+      document.getElementById("check-answer").click();
+      if (!(writingCorrect && pinyinCorrect)) {
+        focusCheckButton();
+      }
+    }
+    if (pinyinInput && typeof pinyinInput.setAttribute === "function" &&
+        (!pinyinInput.getAttribute || !pinyinInput.getAttribute("enterkeyhint"))) {
+      pinyinInput.setAttribute("enterkeyhint", "done");
+    }
+    bindMobileFieldEnter(pinyinInput, submitMobilePinyin);
+    bindAnswerFormSubmit(submitMobilePinyin);
     requestWriters(false);
     bindCheckEnter(function () {
       if (answerRequested) return true;
@@ -1067,7 +1124,7 @@
       }
       document.getElementById("check-answer").click();
       if (writingCorrect && pinyinCorrect) {
-        answerRequested = showAnkiAnswer();
+        if (!answerRequested) answerRequested = showAnkiAnswer();
       } else if (!pinyinCorrect) {
         document.getElementById("pinyin-input").focus();
       }
@@ -1162,6 +1219,36 @@
         pinyinOk: pinyin.ok
       });
       document.getElementById("check-answer").hidden = russian.ok && pinyin.ok;
+      if (russian.ok && pinyin.ok && !answerRequested) {
+        answerRequested = showAnkiAnswer();
+      }
+    });
+    function focusPinyinFromRussian() {
+      if (pinyinInput && typeof pinyinInput.focus === "function") pinyinInput.focus();
+    }
+    function submitMobilePinyin() {
+      if (answerRequested) return;
+      document.getElementById("check-answer").click();
+      if (!(russianCorrect && pinyinCorrect)) {
+        focusCheckButton();
+      }
+    }
+    if (russianInput && typeof russianInput.setAttribute === "function" &&
+        (!russianInput.getAttribute || !russianInput.getAttribute("enterkeyhint"))) {
+      russianInput.setAttribute("enterkeyhint", "next");
+    }
+    if (pinyinInput && typeof pinyinInput.setAttribute === "function" &&
+        (!pinyinInput.getAttribute || !pinyinInput.getAttribute("enterkeyhint"))) {
+      pinyinInput.setAttribute("enterkeyhint", "done");
+    }
+    bindMobileFieldEnter(russianInput, focusPinyinFromRussian);
+    bindMobileFieldEnter(pinyinInput, submitMobilePinyin);
+    bindAnswerFormSubmit(function () {
+      if (document.activeElement === russianInput) {
+        focusPinyinFromRussian();
+      } else {
+        submitMobilePinyin();
+      }
     });
     bindCheckEnter(function () {
       if (answerRequested) return true;
@@ -1175,7 +1262,7 @@
       }
       document.getElementById("check-answer").click();
       if (russianCorrect && pinyinCorrect) {
-        answerRequested = showAnkiAnswer();
+        if (!answerRequested) answerRequested = showAnkiAnswer();
       } else {
         document.getElementById(russianCorrect ? "pinyin-input" : "russian-input").focus();
       }

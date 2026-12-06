@@ -12,13 +12,16 @@ function card(russian, pinyin, options = {}) {
   const document = new EventTarget();
   const nodes = {};
   let blurCalls = 0;
-  for (const id of ["field-uid", "field-pinyin", "field-russian-accepted", "russian-input",
-    "pinyin-input", "russian-status", "pinyin-status", "check-answer"]) {
+  for (const id of ["field-uid", "field-pinyin", "field-russian-accepted", "answer-form",
+    "russian-input", "pinyin-input", "russian-status", "pinyin-status", "check-answer"]) {
     const node = new EventTarget();
     let typeValue = "text";
     const typeHistory = [];
+    const attrs = new Map();
     Object.assign(node, { value: "", textContent: "", placeholder: "", hidden: false, disabled: false,
       typeHistory, classList: { add() {} },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
       focus() { document.activeElement = node; },
       blur() { blurCalls += 1; if (document.activeElement === node) document.activeElement = null; } });
     Object.defineProperty(node, "type", {
@@ -119,14 +122,22 @@ assert.equal(clicked.flips.length, 0);
 clicked.press();
 assert.equal(clicked.flips.length, 1);
 
-const editedAfterSuccess = card("ты", "ni3");
+const clickedCorrect = card("ты", "ni3");
+clickedCorrect.nodes["check-answer"].click();
+assert.equal(clickedCorrect.nodes["check-answer"].hidden, true);
+assert.equal(clickedCorrect.flips.length, 1);
+
+// Without Anki bridge (AnkiWeb), clicking Check hides the button without flipping; editing unhides it.
+const editedAfterSuccess = card("ты", "ni3", { noBridge: true });
 editedAfterSuccess.nodes["check-answer"].click();
+assert.equal(editedAfterSuccess.nodes["check-answer"].hidden, true);
+assert.equal(editedAfterSuccess.flips.length, 0);
 editedAfterSuccess.nodes["pinyin-input"].value = "wrong";
+editedAfterSuccess.nodes["pinyin-input"].dispatchEvent(new Event("input"));
+assert.equal(editedAfterSuccess.nodes["check-answer"].hidden, false);
 editedAfterSuccess.press();
 assert.equal(editedAfterSuccess.flips.length, 0);
 assert.equal(editedAfterSuccess.nodes["check-answer"].hidden, false);
-editedAfterSuccess.press();
-assert.equal(editedAfterSuccess.flips.length, 1);
 
 const ignored = card("ошибка", "wrong");
 ignored.press();
@@ -141,6 +152,8 @@ assert.equal(mobile.nodes["russian-input"].type, "text");
 assert.deepEqual(mobile.nodes["russian-input"].typeHistory, []);
 assert.equal(mobile.nodes["pinyin-input"].type, "text");
 assert.deepEqual(mobile.nodes["pinyin-input"].typeHistory, ["password", "text"]);
+assert.equal(mobile.nodes["russian-input"].getAttribute("enterkeyhint"), "next");
+assert.equal(mobile.nodes["pinyin-input"].getAttribute("enterkeyhint"), "done");
 assert.equal(mobile.nodes["russian-input"].chineseCardsLayoutHandler, undefined);
 assert.equal(mobile.nodes["pinyin-input"].chineseCardsLayoutHandler, undefined);
 assert.equal(mobile.press().defaultPrevented, false);
@@ -161,17 +174,66 @@ mobile.nodes["russian-input"].focus();
 mobile.nodes["check-answer"].click();
 assert.equal(mobile.nodes["check-answer"].hidden, true);
 assert.equal(mobile.getBlurCalls(), 1);
-assert.equal(mobile.flips.length, 0);
-// Editing either field after a correct check must unhide the Check button on mobile.
-mobile.nodes["russian-input"].value = "изменено";
-mobile.nodes["russian-input"].dispatchEvent(new Event("input"));
-assert.equal(mobile.nodes["check-answer"].hidden, false);
-mobile.nodes["russian-input"].value = "ты";
-mobile.nodes["check-answer"].click();
-assert.equal(mobile.nodes["check-answer"].hidden, true);
-mobile.nodes["pinyin-input"].value = "ni4";
-mobile.nodes["pinyin-input"].dispatchEvent(new Event("input"));
-assert.equal(mobile.nodes["check-answer"].hidden, false);
+assert.equal(mobile.flips.length, 1);
+
+// Mobile without bridge: editing either field after a correct check must unhide the Check button.
+const mobileNoBridge = card("ты", "ni3", { mobile: true, noBridge: true });
+mobileNoBridge.nodes["check-answer"].click();
+assert.equal(mobileNoBridge.nodes["check-answer"].hidden, true);
+mobileNoBridge.nodes["russian-input"].value = "изменено";
+mobileNoBridge.nodes["russian-input"].dispatchEvent(new Event("input"));
+assert.equal(mobileNoBridge.nodes["check-answer"].hidden, false);
+mobileNoBridge.nodes["russian-input"].value = "ты";
+mobileNoBridge.nodes["check-answer"].click();
+assert.equal(mobileNoBridge.nodes["check-answer"].hidden, true);
+mobileNoBridge.nodes["pinyin-input"].value = "ni4";
+mobileNoBridge.nodes["pinyin-input"].dispatchEvent(new Event("input"));
+assert.equal(mobileNoBridge.nodes["check-answer"].hidden, false);
+
+// Mobile (Android) Enter flow in zh-to-ru:
+// 1. Enter in russian-input moves focus to pinyin-input without checking/flipping.
+const androidWrong = card("ошибка", "wrong", true);
+androidWrong.nodes["russian-input"].focus();
+const ruEnter = new Event("keydown", { cancelable: true });
+Object.assign(ruEnter, { key: "Enter" });
+androidWrong.nodes["russian-input"].dispatchEvent(ruEnter);
+assert.equal(ruEnter.defaultPrevented, true);
+assert.equal(androidWrong.document.activeElement, androidWrong.nodes["pinyin-input"]);
+assert.equal(androidWrong.flips.length, 0);
+assert.equal(androidWrong.nodes["russian-status"].textContent, "");
+
+// 2. Enter in pinyin-input with wrong answer runs Check, blurs input, and moves focus to check-answer button.
+const pyEnterWrong = new Event("keydown", { cancelable: true });
+Object.assign(pyEnterWrong, { key: "Enter" });
+androidWrong.nodes["pinyin-input"].dispatchEvent(pyEnterWrong);
+assert.equal(pyEnterWrong.defaultPrevented, true);
+assert.equal(androidWrong.flips.length, 0);
+assert.equal(androidWrong.nodes["check-answer"].hidden, false);
+assert.equal(androidWrong.document.activeElement, androidWrong.nodes["check-answer"]);
+assert.match(androidWrong.nodes["russian-status"].textContent, /Неправильно/);
+
+// 3. After fixing both fields, Enter in pinyin-input checks and flips immediately.
+androidWrong.nodes["russian-input"].value = "ты";
+androidWrong.nodes["pinyin-input"].value = "ni3";
+androidWrong.nodes["pinyin-input"].focus();
+const pyEnterRight = new Event("keydown", { cancelable: true });
+Object.assign(pyEnterRight, { key: "Enter" });
+androidWrong.nodes["pinyin-input"].dispatchEvent(pyEnterRight);
+assert.equal(androidWrong.flips.length, 1);
+assert.equal(androidWrong.flips[0].russianOk && androidWrong.flips[0].pinyinOk, true);
+
+// 4. Form submit fallback (for Android IMEs that fire submit instead of keydown Enter).
+const androidSubmit = card("ты", "ni3", true);
+androidSubmit.nodes["russian-input"].focus();
+const sub1 = new Event("submit", { cancelable: true });
+androidSubmit.nodes["answer-form"].dispatchEvent(sub1);
+assert.equal(sub1.defaultPrevented, true);
+assert.equal(androidSubmit.document.activeElement, androidSubmit.nodes["pinyin-input"]);
+assert.equal(androidSubmit.flips.length, 0);
+const sub2 = new Event("submit", { cancelable: true });
+androidSubmit.nodes["answer-form"].dispatchEvent(sub2);
+assert.equal(sub2.defaultPrevented, true);
+assert.equal(androidSubmit.flips.length, 1);
 
 // iOS (iPhone) does NOT toggle pinyin-input to type="password" (Android-only hack).
 const iphone = card("ты", "ni3", { userAgent: "iPhone" });

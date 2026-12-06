@@ -81,7 +81,9 @@ def test_answer_inputs_request_no_keyboard_suggestions():
     assert fronts.count('autocapitalize="none"') == 3
     assert fronts.count('spellcheck="false"') == 2
     assert fronts.count('id="pinyin-input" class="tappable" type="text"') == 2
-    assert 'id="russian-input" class="tappable" lang="ru" type="text" inputmode="text" autocomplete="on" autocorrect="on" autocapitalize="none" spellcheck="true"' in zh_front
+    assert 'id="russian-input" class="tappable" lang="ru" type="text" inputmode="text" autocomplete="on" autocorrect="on" autocapitalize="none" spellcheck="true" enterkeyhint="next"' in zh_front
+    assert fronts.count('enterkeyhint="done"') == 2
+    assert fronts.count('id="answer-form"') == 2
     assert 'type="password"' not in fronts
 
 
